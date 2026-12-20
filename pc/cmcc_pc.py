@@ -8,6 +8,14 @@ Windows 免安装单文件 exe 由 GitHub Actions 用 PyInstaller 打包本入�
 import os
 import sys
 
+# Windows 控制台默认编码（如 cp1252/gbk）打印中文帮助/日志会 UnicodeEncodeError 崩溃；
+# 入口最早处强制 stdout/stderr 为 UTF-8（errors=replace 兜底，绝不因编码崩）。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # 源码运行时能找到同仓库的 cmcc_multi.py；PyInstaller 打包后模块已内置。
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
