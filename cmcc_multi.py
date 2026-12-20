@@ -1538,6 +1538,514 @@ def cmd_wechat(_):
     threading.Thread(target=wx.poll_loop, args=(hub, hub.stop), daemon=True).start()
     hub.wait()
 
+# ---------- PC端：本地Web管理界面（仅127.0.0.1，访问密码+配置口令） ----------
+# 安全：硬编码只绑回环地址（不接受局域网/公网连接）、Host校验防DNS重绑定、
+# 访问密码scrypt哈希（或环境变量注入不落盘）、登录限流锁定、会话随机令牌
+# HttpOnly+SameSite=Strict Cookie、POST须CSRF令牌+Origin校验、CSP锁定零第三方
+# 资源、响应no-store、请求体上限、审计日志零凭证零正文。PC端只做管理与状态
+# 查看，不启动微信/主号常驻（避免与已运行中控重复登录互踢），常驻仍用原命令。
+PC_DEFAULT_PORT = 18766
+_PC_SESSION_IDLE = 1800       # 30分钟无操作自动退出
+_PC_SESSION_MAX = 8 * 3600    # 会话最长8小时
+_PC_BODY_MAX = 16384
+
+def _pc_audit(action, detail=""):
+    """审计日志：只记动作与别名，scrub脱敏，绝不记密码/Key/令牌/正文。"""
+    try:
+        HOME.mkdir(parents=True, exist_ok=True); os.chmod(HOME, 0o700)
+        path = HOME / "pc.log"
+        if path.exists() and path.stat().st_size > 1_000_000:
+            os.replace(path, HOME / "pc.log.1")
+        line = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} {action} "
+                f"{scrub(detail)[:200]}\n")
+        line = re.sub(r"1\d{10}", lambda m: mask_phone(m.group()), line)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(line)
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+def _pc_tail(path, lines=200):
+    try:
+        if not path.exists() or path.is_symlink():
+            return ""
+        with open(path, "rb") as f:
+            f.seek(0, 2); size = f.tell()
+            f.seek(max(0, size - 262144))
+            text = f.read().decode("utf-8", "ignore")
+        text = re.sub(r"1\d{10}", lambda m: mask_phone(m.group()), scrub(text))
+        return "\n".join(text.splitlines()[-lines:])
+    except Exception:
+        return ""
+
+def _pc_encrypted_secrets(cfg):
+    out = [a.get("api_key", "") for a in cfg.get("accounts", [])]
+    out += [w.get("token", "") for w in (cfg.get("wuyouxing") or {}).get("accounts", [])]
+    out.append((cfg.get("wechat") or {}).get("bot_token", ""))
+    out.append((cfg.get("wuyouxing") or {}).get("protocol_enc", ""))
+    return [s for s in out if isinstance(s, str) and s.startswith("enc1:")]
+
+def _pc_unlock_passphrase(cfg, provided):
+    """校验配置口令（能解密已有凭证才算对），通过后仅存进程内存。"""
+    global _PASSPHRASE
+    pw = (provided or "").strip() or passphrase()
+    if not pw:
+        return False, "请输入配置口令（加密存储凭证用，首次使用即设定）"
+    if len(pw) < 6:
+        return False, "配置口令至少6位"
+    for blob in _pc_encrypted_secrets(cfg):
+        try:
+            decrypt_secret(blob, pw)
+        except Exception:
+            return False, "配置口令不正确"
+        break
+    _PASSPHRASE = pw
+    # 旧明文凭证顺手迁移为口令加密
+    changed = False
+    for a in cfg.get("accounts", []):
+        if a.get("api_key") and not a["api_key"].startswith("enc1:"):
+            a["api_key"] = encrypt_secret(a["api_key"], pw); changed = True
+    for w in (cfg.get("wuyouxing") or {}).get("accounts", []):
+        if w.get("token") and not w["token"].startswith("enc1:"):
+            w["token"] = encrypt_secret(w["token"], pw); changed = True
+    wx = cfg.get("wechat") or {}
+    if wx.get("bot_token") and not wx["bot_token"].startswith("enc1:"):
+        wx["bot_token"] = encrypt_secret(wx["bot_token"], pw); changed = True
+    if changed:
+        save_config(cfg)
+    return True, ""
+
+def _pc_status(cfg):
+    wyx = {w["alias"]: w for w in (cfg.get("wuyouxing") or {}).get("accounts", [])}
+    accounts = []
+    for a in cfg.get("accounts", []):
+        w = wyx.get(a["alias"])
+        accounts.append({
+            "alias": a["alias"], "note": a.get("note", ""),
+            "phone": mask_phone(a.get("phone", "")),
+            "key_encrypted": str(a.get("api_key", "")).startswith("enc1:"),
+            "wyx": None if w is None else {
+                "hosting": w.get("hosting", "unknown"),
+                "has_token": bool(w.get("token")),
+                "token_encrypted": str(w.get("token", "")).startswith("enc1:"),
+                "last_ok_at": w.get("last_ok_at") or None,
+                "last_event_at": w.get("last_event_at") or None,
+                "last_event_type": w.get("last_event_type", ""),
+                "auth_fails": w.get("auth_fails", 0),
+            }})
+    wx = cfg.get("wechat") or {}
+    return {
+        "accounts": accounts,
+        "wechat": {"bound": bool(wx.get("bot_token")),
+                   "bot_id": mask(wx.get("bot_id", "")) if wx.get("bot_id") else "",
+                   "user_id": mask(wx.get("user_id", "")) if wx.get("user_id") else "",
+                   "token_encrypted": str(wx.get("bot_token", "")).startswith("enc1:")},
+        "master_code_set": bool(cfg.get("master_code_hash")),
+        "wyx_bridge_secret_set": bool((cfg.get("wuyouxing") or {}).get("bridge_secret_hash")),
+        "pc_password_env": bool(os.environ.get("CMCC_PC_PASSWORD")),
+        "home": str(HOME),
+    }
+
+_PC_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>cmcc-multi PC管理</title><link rel="stylesheet" href="/app.css"></head>
+<body><header><h1>cmcc-multi PC管理</h1><span id="who"></span>
+<button id="logout" class="hidden">退出登录</button></header>
+<main>
+<section id="login" class="card hidden"><h2>登录</h2>
+<p class="muted">仅本机访问。访问密码保护管理界面，配置口令用于解密本地凭证，两者都只在本机校验、不出机器。</p>
+<label>访问密码<input id="pw" type="password" autocomplete="current-password"></label>
+<label>配置口令<input id="pp" type="password" autocomplete="off" placeholder="加密存储凭证的口令（首次即设定，至少6位）"></label>
+<button id="loginBtn">登录</button><p id="loginErr" class="err"></p></section>
+<div id="app" class="hidden">
+<section class="card"><h2>号码 / 备注 / 无忧行托管</h2><div id="accounts"></div>
+<h3>添加号码</h3><div class="row">
+<input id="newAlias" placeholder="别名 如 sub1"><input id="newPhone" placeholder="手机号" inputmode="numeric">
+<input id="newNote" placeholder="备注 如 工作"><input id="newKey" type="password" placeholder="Channel API Key（ak_/app_）" autocomplete="off">
+<button id="addBtn">添加</button></div>
+<p class="muted">Key 只在本机口令加密存储，界面永不回显。无忧行先绑副卡试托管。</p></section>
+<section class="card"><h2>微信控制 / 中控状态</h2><div id="wechat"></div>
+<p class="muted">PC端只查看状态、不启动常驻，避免与已运行中控重复登录互踢。绑定微信：终端运行 wechat-login；常驻控制：wechat 或 master 主号别名。</p></section>
+<section class="card"><h2>日志</h2><button id="logBtn">刷新日志</button>
+<pre id="logs"></pre><p class="muted">日志已脱敏（零凭证、零正文、号码打码）。</p></section>
+<section class="card"><h2>修改访问密码</h2><div class="row">
+<input id="curPw" type="password" placeholder="当前访问密码" autocomplete="current-password">
+<input id="newPw" type="password" placeholder="新访问密码（至少8位）" autocomplete="new-password">
+<button id="pwBtn">修改</button></div><p id="pwMsg" class="muted"></p></section>
+</div><p id="msg" class="err"></p></main>
+<script src="/app.js"></script></body></html>"""
+
+_PC_CSS = """body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
+header{display:flex;gap:12px;align-items:center;padding:14px 20px;background:#1b1b1b}
+h1{font-size:18px;margin:0;flex:1}main{max-width:960px;margin:0 auto;padding:16px}
+.card{background:#1e1e1e;border:1px solid #333;border-radius:12px;padding:16px;margin-bottom:16px}
+label{display:block;margin:10px 0}input,select{background:#111;color:#eee;border:1px solid #444;
+border-radius:8px;padding:8px;margin:4px 4px 4px 0}label input{display:block;width:100%;box-sizing:border-box}
+button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;margin:4px 4px 4px 0}
+button.danger{background:#b91c1c}button.ghost{background:#374151}
+.row{display:flex;flex-wrap:wrap;align-items:center}.hidden{display:none}
+.muted{color:#9ca3af;font-size:13px}.err{color:#f87171;min-height:1em}
+table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #333;text-align:left;vertical-align:top}
+pre{background:#0a0a0a;border:1px solid #333;border-radius:8px;padding:12px;overflow:auto;
+max-height:360px;white-space:pre-wrap;font-size:12px}.badge{padding:2px 8px;border-radius:99px;background:#374151}
+.badge.on{background:#166534}.badge.off{background:#7f1d1d}"""
+
+_PC_JS = """"use strict";
+let csrf="";
+const $=id=>document.getElementById(id);
+function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e;}
+async function api(path,body){
+  const opt={headers:{}};
+  if(body!==undefined){opt.method="POST";opt.headers["Content-Type"]="application/json";
+    opt.headers["X-CSRF"]=csrf;opt.body=JSON.stringify(body);}
+  const r=await fetch(path,opt);let d={};try{d=await r.json();}catch(e){}
+  if(!r.ok)throw new Error(d.error||("请求失败 "+r.status));
+  return d;}
+function showErr(e){$("msg").textContent=e.message||String(e);}
+async function refresh(){
+  try{const d=await api("/api/status");csrf=d.csrf||csrf;
+    $("login").classList.add("hidden");$("app").classList.remove("hidden");
+    $("logout").classList.remove("hidden");$("who").textContent="本机管理 · "+d.home;
+    render(d);loadLogs();
+  }catch(e){$("login").classList.remove("hidden");$("app").classList.add("hidden");
+    $("logout").classList.add("hidden");}}
+function render(d){
+  const box=$("accounts");box.textContent="";
+  if(!d.accounts.length)box.appendChild(el("p","暂无号码，在下方添加。","muted"));
+  const t=el("table");const hr=el("tr");
+  ["别名","手机号","备注","无忧行托管","操作"].forEach(h=>hr.appendChild(el("th",h)));
+  t.appendChild(hr);
+  d.accounts.forEach(a=>{
+    const tr=el("tr");
+    tr.appendChild(el("td",a.alias));tr.appendChild(el("td",a.phone));
+    const tdNote=el("td");const inp=el("input");inp.value=a.note;inp.placeholder="备注";inp.maxLength=30;
+    const save=el("button","保存备注","ghost");
+    save.onclick=async()=>{try{await api("/api/accounts/note",{alias:a.alias,note:inp.value});refresh();}catch(e){showErr(e);}};
+    tdNote.append(inp,save);tr.appendChild(tdNote);
+    const tdWyx=el("td");
+    if(!a.wyx){const b=el("button","绑定无忧行","ghost");
+      b.onclick=async()=>{try{await api("/api/wyx/add",{alias:a.alias});refresh();}catch(e){showErr(e);}};
+      tdWyx.append(el("span","未绑定 ","muted"),b);
+    }else{
+      const names={on:"托管中",off:"未托管",unknown:"状态未知"};
+      const badge=el("span",names[a.wyx.hosting]||a.wyx.hosting,"badge "+a.wyx.hosting);
+      const sel=el("select");
+      [["on","托管中"],["off","未托管"],["unknown","状态未知"]].forEach(([v,n])=>{
+        const o=el("option",n);o.value=v;if(v===a.wyx.hosting)o.selected=true;sel.appendChild(o);});
+      sel.onchange=async()=>{try{await api("/api/wyx/set",{alias:a.alias,state:sel.value});refresh();}catch(e){showErr(e);}};
+      const un=el("button","解绑","ghost");
+      un.onclick=async()=>{if(!confirm("解绑 "+a.alias+" 的无忧行？令牌随之删除。"))return;
+        try{await api("/api/wyx/remove",{alias:a.alias});refresh();}catch(e){showErr(e);}};
+      tdWyx.append(badge,el("br"),sel,un);
+      const extra=[];
+      extra.push(a.wyx.has_token?(a.wyx.token_encrypted?"令牌已加密":"令牌旧明文"):"未存令牌");
+      if(a.wyx.last_event_at)extra.push("最近"+a.wyx.last_event_type+" "+new Date(a.wyx.last_event_at*1000).toLocaleString());
+      if(a.wyx.auth_fails)extra.push("连续失效 "+a.wyx.auth_fails+" 次");
+      tdWyx.appendChild(el("div",extra.join(" · "),"muted"));
+    }
+    tr.appendChild(tdWyx);
+    const tdOp=el("td");const del=el("button","删除号码","danger");
+    del.onclick=async()=>{if(!confirm("删除号码 "+a.alias+"？其无忧行绑定与令牌一并删除。"))return;
+      try{await api("/api/accounts/remove",{alias:a.alias});refresh();}catch(e){showErr(e);}};
+    tdOp.appendChild(del);tr.appendChild(tdOp);t.appendChild(tr);});
+  if(d.accounts.length)box.appendChild(t);
+  const w=$("wechat");w.textContent="";
+  const lines=[
+    "微信 ClawBot："+(d.wechat.bound?("已绑定 bot="+d.wechat.bot_id+" user="+d.wechat.user_id+
+      (d.wechat.token_encrypted?"（令牌口令加密）":"（令牌旧明文）")):"未绑定"),
+    "主号中控控制口令："+(d.master_code_set?"已设置":"未设置（首次 master 时设置）"),
+    "无忧行事件桥密钥："+(d.wyx_bridge_secret_set?"已设置":"未设置（wyx-bridge-secret 生成）")];
+  lines.forEach(s=>w.appendChild(el("p",s)));
+  if(d.pc_password_env)$("pwMsg").textContent="访问密码由环境变量 CMCC_PC_PASSWORD 管理，界面内不可修改。";
+}
+async function loadLogs(){
+  try{const d=await api("/api/logs");
+    $("logs").textContent=(d.pc||"（暂无PC日志）")+(d.cmcc?"\\n--- cmcc.log ---\\n"+d.cmcc:"");
+  }catch(e){showErr(e);}}
+$("loginBtn").onclick=async()=>{
+  $("loginErr").textContent="";
+  try{const d=await api("/api/login",{password:$("pw").value,passphrase:$("pp").value});
+    csrf=d.csrf;$("pw").value="";$("pp").value="";refresh();
+  }catch(e){$("loginErr").textContent=e.message;}};
+$("logout").onclick=async()=>{try{await api("/api/logout",{});}catch(e){}location.reload();};
+$("addBtn").onclick=async()=>{
+  try{await api("/api/accounts",{alias:$("newAlias").value,phone:$("newPhone").value,
+    note:$("newNote").value,key:$("newKey").value});
+    $("newKey").value="";$("newAlias").value="";$("newPhone").value="";$("newNote").value="";
+    $("msg").textContent="";refresh();
+  }catch(e){showErr(e);}};
+$("logBtn").onclick=loadLogs;
+$("pwBtn").onclick=async()=>{
+  try{await api("/api/pc/password",{current:$("curPw").value,new_password:$("newPw").value});
+    $("curPw").value="";$("newPw").value="";
+    $("pwMsg").textContent="已修改，请重新登录。";setTimeout(()=>location.reload(),800);
+  }catch(e){$("pwMsg").textContent=e.message;}};
+refresh();
+"""
+
+def cmd_pc(args):
+    import http.server
+    from http.cookies import SimpleCookie
+    port = args.port or _env_int("CMCC_PC_PORT", PC_DEFAULT_PORT, 1024, 65535)
+    cfg = load_config()
+    env_pw = os.environ.get("CMCC_PC_PASSWORD", "")
+    if env_pw and len(env_pw) < 8:
+        raise SystemExit("CMCC_PC_PASSWORD 至少8位")
+    if not env_pw and not (cfg.get("pc") or {}).get("password_hash"):
+        if not sys.stdin.isatty():
+            raise SystemExit("首次运行请在终端交互设置PC访问密码，"
+                             "或设置环境变量 CMCC_PC_PASSWORD（至少8位）")
+        while True:
+            pw = getpass.getpass("设置PC管理访问密码（至少8位，不回显）: ")
+            if len(pw) >= 8 and pw == getpass.getpass("再输一次确认: "):
+                break
+            print("访问密码至少8位且两次一致")
+        cfg.setdefault("pc", {})["password_hash"] = hash_code(pw)
+        save_config(cfg); print("PC访问密码已设置（scrypt哈希存储）")
+
+    state = {"sessions": {}, "fails": 0, "lock_until": 0.0,
+             "lock": threading.Lock(), "cfg_lock": threading.Lock()}
+
+    def check_password(cfg_now, pw):
+        if env_pw:
+            return hmac.compare_digest(pw, env_pw)
+        stored = (cfg_now.get("pc") or {}).get("password_hash", "")
+        return bool(stored) and verify_code(pw, stored)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "cmcc-pc"; sys_version = ""
+        timeout = 15
+        def log_message(self, *a):
+            pass  # 不记访问日志正文/来源，审计走 _pc_audit
+        def _send(self, status, body, ctype="application/json", extra=None):
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body, ensure_ascii=False).encode()
+            elif isinstance(body, str):
+                body = body.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+            self.send_header("Content-Security-Policy",
+                "default-src 'none'; script-src 'self'; style-src 'self'; "
+                "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
+                "form-action 'self'; frame-ancestors 'none'")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        def _host_ok(self):
+            return self.headers.get("Host", "") in (
+                f"127.0.0.1:{port}", f"localhost:{port}")
+        def _origin_ok(self):
+            for h in ("Origin", "Referer"):
+                v = self.headers.get(h, "")
+                if v and urlparse(v).netloc not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                    return False
+            return True
+        def _session(self):
+            try:
+                cookie = SimpleCookie(self.headers.get("Cookie", ""))
+                token = cookie["cmcc_pc_session"].value
+            except Exception:
+                return None, None
+            key = hashlib.sha256(token.encode()).hexdigest()
+            with state["lock"]:
+                s = state["sessions"].get(key)
+                if not s:
+                    return None, None
+                now = time.time()
+                if now - s["last"] > _PC_SESSION_IDLE or now - s["created"] > _PC_SESSION_MAX:
+                    del state["sessions"][key]
+                    return None, None
+                s["last"] = now
+                return key, s
+        def do_GET(self):
+            if not self._host_ok():
+                return self._send(403, {"error": "拒绝：仅本机访问"})
+            path = urlparse(self.path).path
+            if path == "/":
+                return self._send(200, _PC_HTML, "text/html; charset=utf-8")
+            if path == "/app.css":
+                return self._send(200, _PC_CSS, "text/css; charset=utf-8")
+            if path == "/app.js":
+                return self._send(200, _PC_JS, "text/javascript; charset=utf-8")
+            key, s = self._session()
+            if not s:
+                return self._send(401, {"error": "未登录或会话过期"})
+            if path == "/api/status":
+                with state["cfg_lock"]:
+                    data = _pc_status(load_config())
+                data["csrf"] = s["csrf"]
+                return self._send(200, data)
+            if path == "/api/logs":
+                return self._send(200, {"pc": _pc_tail(HOME / "pc.log"),
+                                        "cmcc": _pc_tail(HOME / "cmcc.log")})
+            return self._send(404, {"error": "不存在"})
+        def do_POST(self):
+            if not self._host_ok() or not self._origin_ok():
+                return self._send(403, {"error": "拒绝：来源校验失败"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if n < 0 or n > _PC_BODY_MAX:
+                return self._send(413, {"error": "请求过大"})
+            try:
+                data = json.loads(self.rfile.read(n) or b"{}")
+                if not isinstance(data, dict):
+                    raise ValueError
+            except Exception:
+                return self._send(400, {"error": "JSON格式不对"})
+            path = urlparse(self.path).path
+            if path == "/api/login":
+                return self._login(data)
+            key, s = self._session()
+            if not s:
+                return self._send(401, {"error": "未登录或会话过期"})
+            if not hmac.compare_digest(self.headers.get("X-CSRF", ""), s["csrf"]):
+                return self._send(403, {"error": "CSRF校验失败，请刷新页面"})
+            try:
+                with state["cfg_lock"]:
+                    result = self._mutate(path, data, key)
+                return self._send(200, result)
+            except SystemExit as e:      # clean_*/find 的校验提示
+                return self._send(400, {"error": str(e)})
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+        def _login(self, data):
+            now = time.time()
+            with state["lock"]:
+                if now < state["lock_until"]:
+                    return self._send(429, {"error": "登录失败过多，已锁定5分钟"})
+            pw = str(data.get("password", ""))[:200]
+            with state["cfg_lock"]:
+                cfg_now = load_config()
+                ok_pw = check_password(cfg_now, pw)
+                ok_pp, msg = (False, "")
+                if ok_pw:
+                    ok_pp, msg = _pc_unlock_passphrase(
+                        cfg_now, str(data.get("passphrase", ""))[:200])
+            if not (ok_pw and ok_pp):
+                with state["lock"]:
+                    state["fails"] += 1
+                    if state["fails"] >= 5:
+                        state["fails"] = 0
+                        state["lock_until"] = now + 300
+                _pc_audit("login_fail")
+                time.sleep(1)  # 拖慢爆破
+                return self._send(401, {"error": msg if ok_pw else "访问密码不正确"})
+            with state["lock"]:
+                state["fails"] = 0
+                token = secrets.token_urlsafe(32)
+                csrf = secrets.token_urlsafe(32)
+                state["sessions"][hashlib.sha256(token.encode()).hexdigest()] = {
+                    "csrf": csrf, "created": now, "last": now}
+            _pc_audit("login_ok")
+            return self._send(200, {"ok": True, "csrf": csrf},
+                extra={"Set-Cookie": f"cmcc_pc_session={token}; Path=/; "
+                       "HttpOnly; SameSite=Strict"})
+        def _mutate(self, path, data, session_key):
+            cfg_now = load_config()
+            if path == "/api/logout":
+                with state["lock"]:
+                    state["sessions"].pop(session_key, None)
+                _pc_audit("logout")
+                return {"ok": True}
+            if path == "/api/accounts":
+                alias = clean_alias(data.get("alias", ""))
+                phone = clean_phone(data.get("phone", ""))
+                note = clean_note(data.get("note", ""))
+                key = clean_key(data.get("key", ""))
+                if any(a["alias"] == alias for a in cfg_now["accounts"]):
+                    raise ValueError(f"别名已存在: {alias}")
+                cfg_now["accounts"].append({
+                    "alias": alias, "phone": phone, "note": note,
+                    "api_key": encrypt_secret(key, required_passphrase())})
+                save_config(cfg_now); _pc_audit("account_add", alias)
+                return {"ok": True}
+            if path == "/api/accounts/note":
+                acct = find(cfg_now, clean_alias(data.get("alias", "")))
+                acct["note"] = clean_note(data.get("note", ""))
+                save_config(cfg_now); _pc_audit("account_note", acct["alias"])
+                return {"ok": True}
+            if path == "/api/accounts/remove":
+                alias = clean_alias(data.get("alias", ""))
+                find(cfg_now, alias)
+                cfg_now["accounts"] = [a for a in cfg_now["accounts"]
+                                       if a["alias"] != alias]
+                w = wyx_cfg(cfg_now)
+                w["accounts"] = [x for x in w["accounts"] if x["alias"] != alias]
+                save_config(cfg_now); _pc_audit("account_remove", alias)
+                return {"ok": True}
+            if path == "/api/wyx/add":
+                alias = clean_alias(data.get("alias", ""))
+                find(cfg_now, alias)
+                w = wyx_cfg(cfg_now)
+                if any(x["alias"] == alias for x in w["accounts"]):
+                    raise ValueError(f"无忧行已绑定 {alias}")
+                w["accounts"].append({"alias": alias, "hosting": "unknown",
+                                      "added_at": time.time()})
+                save_config(cfg_now); _pc_audit("wyx_add", alias)
+                return {"ok": True}
+            if path == "/api/wyx/set":
+                alias = clean_alias(data.get("alias", ""))
+                state_v = str(data.get("state", ""))
+                if state_v not in ("on", "off", "unknown"):
+                    raise ValueError("托管状态须为 on/off/unknown")
+                entry = next((x for x in wyx_cfg(cfg_now)["accounts"]
+                              if x["alias"] == alias), None)
+                if not entry:
+                    raise ValueError(f"无忧行未绑定 {alias}，先绑定")
+                entry["hosting"] = state_v
+                save_config(cfg_now); _pc_audit("wyx_set", f"{alias} {state_v}")
+                return {"ok": True}
+            if path == "/api/wyx/remove":
+                alias = clean_alias(data.get("alias", ""))
+                w = wyx_cfg(cfg_now)
+                w["accounts"] = [x for x in w["accounts"] if x["alias"] != alias]
+                save_config(cfg_now); _pc_audit("wyx_remove", alias)
+                return {"ok": True}
+            if path == "/api/pc/password":
+                if env_pw:
+                    raise ValueError("访问密码由环境变量管理，界面内不可修改")
+                if not check_password(cfg_now, str(data.get("current", ""))[:200]):
+                    raise ValueError("当前访问密码不正确")
+                new_pw = str(data.get("new_password", ""))
+                if len(new_pw) < 8 or len(new_pw) > 200:
+                    raise ValueError("新访问密码至少8位")
+                cfg_now.setdefault("pc", {})["password_hash"] = hash_code(new_pw)
+                save_config(cfg_now)
+                with state["lock"]:
+                    state["sessions"].clear()  # 改密后全部会话失效，重新登录
+                _pc_audit("pc_password_change")
+                return {"ok": True}
+            raise ValueError("不存在的操作")
+
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        raise SystemExit(f"PC管理端口 {port} 启动失败（可能已被占用）: {e.strerror or e}")
+    url = f"http://127.0.0.1:{port}/"
+    print(f"PC管理已启动（仅本机 127.0.0.1，不对外）: {url}\n"
+          "关闭此窗口/Ctrl+C 退出。微信/主号常驻请另行运行 wechat / master。", flush=True)
+    _pc_audit("pc_start", f"port={port}")
+    if not args.no_browser:
+        threading.Timer(0.5, lambda: __import__("webbrowser").open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nPC管理已退出")
+    finally:
+        server.server_close()
+
+
 def main():
     ap = argparse.ArgumentParser(prog="cmcc-multi", description="移动多号直连 + 主号/微信iLink直连控制（纯本地无第三方）")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1560,6 +2068,10 @@ def main():
     p.set_defaults(fn=cmd_listen)
     p = sub.add_parser("master", help="中控集体管理（主号发指令控制全部号码）")
     p.add_argument("alias", help="主号别名"); p.set_defaults(fn=cmd_master)
+    p = sub.add_parser("pc", help="PC端本地Web管理（仅127.0.0.1，访问密码）")
+    p.add_argument("--port", type=int, default=0, help="端口，默认18766或CMCC_PC_PORT")
+    p.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
+    p.set_defaults(fn=cmd_pc)
     sub.add_parser("wechat-login", help="微信扫码绑定 iLink（纯本地直连）").set_defaults(fn=cmd_wechat_login)
     sub.add_parser("wechat-check", help="查看微信绑定状态").set_defaults(fn=cmd_wechat_check)
     sub.add_parser("wechat", help="微信 iLink 控制移动多号（常驻）").set_defaults(fn=cmd_wechat)

@@ -45,6 +45,16 @@ docker compose logs -f
 3. 青龙终端交互运行一次 `python3 cmcc_multi.py wechat-login` 扫码绑微信。
 4. 新建任务运行 `qinglong/cmcc_multi_ql.py` 并常驻（手动运行保持，或守护方式；勿分钟级 cron 反复拉起，脚本带单例锁，重复拉起自动退出）。数据默认存 `/ql/data/cmcc-multi`。
 
+## 部署方式四：PC端（Windows 免安装单文件）
+
+本地 Web 管理界面：管理号码/备注、无忧行托管状态、微信控制状态、查看日志。
+
+- **Windows 单文件 exe**：GitHub 仓库 Actions → `Build Windows PC (single-file exe)` → 下载 artifact `cmcc-multi-pc-windows`，解压得 `cmcc-multi-pc.exe`（附 SHA256 校验文件），双击即用，免安装、免管理员权限、无需装 Python。数据存用户目录 `~/.cmcc-multi`，与命令行版共用同一份配置。
+- **源码直跑**（任意系统）：`python3 pc/cmcc_pc.py` 或 `./cmcc_multi.py pc [--port 18766] [--no-browser]`，自动打开浏览器到 `http://127.0.0.1:18766/`。
+- 首次运行在控制台设置**访问密码**（至少8位，scrypt 哈希存储；也可用环境变量 `CMCC_PC_PASSWORD` 注入不落盘）。登录时再输入**配置口令**解锁本地加密凭证（与命令行 `CMCC_MULTI_PASSPHRASE` 同一个，首次即设定）。
+- 安全：硬编码只绑 `127.0.0.1`（局域网/公网连不上，勿做端口映射/反代暴露）、Host 校验防 DNS 重绑定、登录失败5次锁定5分钟、会话 HttpOnly+SameSite=Strict、POST 须 CSRF 令牌+Origin 校验、CSP 锁定零第三方资源、界面永不回显 Key/令牌、审计日志 `pc.log` 零凭证零正文。
+- 边界：PC端只做管理与状态查看，**不启动**微信/主号常驻（避免与已运行中控重复登录互踢）；常驻仍运行 `wechat` 或 `master <主号别名>`，无忧行验证码登录/托管开关仍用 `wyx-login`/`wyx-hosting` 命令。
+
 ## 指令（主号短信 / 微信相同）
 
 指令须以「控制口令 + 空格」开头，如 `8888 状态`：
@@ -68,6 +78,7 @@ docker compose logs -f
 | `send <别名>\|--all --text <内容> [--to]` | 单发 / 群发 |
 | `listen <别名>\|--all [--once]` | 监听（日志只记类型/长度） |
 | `master <主号别名>` | 主号短信中控 |
+| `pc [--port] [--no-browser]` | PC端本地Web管理（仅127.0.0.1，访问密码+配置口令） |
 | `wechat-login` / `wechat-check` / `wechat` | 微信 iLink 扫码绑定 / 状态 / 控制常驻 |
 | `wyx-add <别名>` / `wyx-list` / `wyx-remove` / `wyx-set <别名> on\|off\|unknown` | 无忧行绑定（副卡优先）/ 状态 / 解绑 / 标记托管 |
 | `wyx-status [--probe]` | 托管状态；`--probe` 只测官方接口 TLS 连通性，不发凭证 |
