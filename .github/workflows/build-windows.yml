@@ -1,0 +1,44 @@
+name: Build Windows PC (single-file exe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "cmcc_multi.py"
+      - "pc/**"
+      - ".github/workflows/build-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip "pyinstaller>=6,<7"
+      - name: Build single-file exe (portable, no install)
+        run: >
+          python -m PyInstaller --onefile --console --clean --noconfirm
+          --name cmcc-multi-pc --paths . pc/cmcc_pc.py
+      - name: Smoke test exe help
+        shell: pwsh
+        run: .\dist\cmcc-multi-pc.exe --help
+      - name: SHA256
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist\cmcc-multi-pc.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  cmcc-multi-pc.exe" | Out-File -Encoding ascii dist\cmcc-multi-pc.exe.sha256
+          Get-Content dist\cmcc-multi-pc.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cmcc-multi-pc-windows
+          path: |
+            dist/cmcc-multi-pc.exe
+            dist/cmcc-multi-pc.exe.sha256
+          retention-days: 30
