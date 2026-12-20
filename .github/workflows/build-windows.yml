@@ -28,6 +28,8 @@ jobs:
           --name cmcc-multi-pc --paths . pc/cmcc_pc.py
       - name: Smoke test exe help
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
         run: .\dist\cmcc-multi-pc.exe --help
       - name: SHA256
         shell: pwsh
