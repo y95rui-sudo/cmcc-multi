@@ -1,0 +1,23 @@
+services:
+  cmcc-multi:
+    build: .
+    container_name: cmcc-multi
+    restart: unless-stopped
+    environment:
+      # 必填：配置口令（凭证加密）与控制口令，改成自己的，勿提交仓库
+      CMCC_MULTI_PASSPHRASE: "改成你的配置口令"
+      CMCC_CONTROL_CODE: "改成你的控制口令"
+      # 首次导入号码（导入后删掉这行）：别名:手机号:Key;别名2:手机号:Key
+      # CMCC_ADD_ACCOUNTS: "main:138xxxxxxxx:ak_xxx;sub:139xxxxxxxx:ak_yyy"
+      CMCC_MODE: "wechat"        # wechat=微信控制 / master=主号中控 / listen=只监听
+      CMCC_MASTER_ALIAS: "main"  # master 模式主号别名
+    volumes:
+      - cmcc-data:/data          # 凭证持久化（加密存储）
+    entrypoint: ["python3", "qinglong/cmcc_multi_ql.py"]
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+volumes:
+  cmcc-data:

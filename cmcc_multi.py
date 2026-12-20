@@ -1,0 +1,1103 @@
+#!/usr/bin/env python3
+"""移动多号直连 + 主号/微信iLink直连控制。纯本地、纯标准库、无第三方中转；凭证仅存本地加密。"""
+import argparse, base64, getpass, hashlib, hmac, json, os, re, secrets
+import socket, ssl, struct, sys, threading, time, urllib.error, urllib.request, uuid
+from pathlib import Path
+from urllib.parse import urlparse, quote
+
+WS_URL = "wss://5gvas01.cmicmaap.com/gtw-ai/openclaw/ws/msg"  # 硬编码，防环境变量劫持凭证去向
+VERSION = "2.0"
+HOME = Path(os.environ.get("CMCC_MULTI_HOME", Path.home() / ".cmcc-multi"))
+CONFIG = HOME / "accounts.json"
+
+def _keystream(key: bytes, nonce: bytes, n: int) -> bytes:
+    out, ctr = b"", 0
+    while len(out) < n:
+        out += hmac.new(key, nonce + struct.pack(">Q", ctr), hashlib.sha256).digest()
+        ctr += 1
+    return out[:n]
+
+def encrypt_secret(plain: str, passphrase: str) -> str:
+    salt, nonce = secrets.token_bytes(16), secrets.token_bytes(16)
+    key = hashlib.scrypt(passphrase.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    data = plain.encode()
+    ct = bytes(a ^ b for a, b in zip(data, _keystream(key, nonce, len(data))))
+    tag = hmac.new(key, b"cmcc-multi" + salt + nonce + ct, hashlib.sha256).digest()
+    return "enc1:" + base64.b64encode(salt + nonce + tag + ct).decode()
+
+def decrypt_secret(blob: str, passphrase: str) -> str:
+    raw = base64.b64decode(blob[5:])
+    salt, nonce, tag, ct = raw[:16], raw[16:32], raw[32:64], raw[64:]
+    key = hashlib.scrypt(passphrase.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    expect = hmac.new(key, b"cmcc-multi" + salt + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expect):
+        raise ValueError("口令错误或配置已损坏")
+    return bytes(a ^ b for a, b in zip(ct, _keystream(key, nonce, len(ct)))).decode()
+
+_PASSPHRASE = ""
+def passphrase():
+    global _PASSPHRASE
+    if not _PASSPHRASE:
+        _PASSPHRASE = os.environ.get("CMCC_MULTI_PASSPHRASE", "")
+    return _PASSPHRASE
+
+def required_passphrase():
+    """凭证默认口令加密：无口令不落盘。"""
+    global _PASSPHRASE
+    p = passphrase()
+    if p:
+        return p
+    if not sys.stdin.isatty():
+        raise SystemExit("请先设置环境变量 CMCC_MULTI_PASSPHRASE（凭证默认加密存储）")
+    while True:
+        p = getpass.getpass("设置配置口令（加密存储凭证，至少6位）: ")
+        if len(p) < 6:
+            print("口令至少6位"); continue
+        if p != getpass.getpass("再输一次确认: "):
+            print("两次不一致，重输"); continue
+        _PASSPHRASE = p
+        return p
+
+def hash_code(code):
+    salt = secrets.token_bytes(16)
+    h = hashlib.scrypt(code.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(h).decode()
+
+def verify_code(code, stored):
+    try:
+        _, salt_b64, h_b64 = stored.split("$")
+        h = hashlib.scrypt(code.encode(), salt=base64.b64decode(salt_b64),
+                           n=2**14, r=8, p=1, dklen=32)
+        return hmac.compare_digest(h, base64.b64decode(h_b64))
+    except Exception:
+        return False
+
+def prompt_control_code(label):
+    env = os.environ.get("CMCC_CONTROL_CODE", "")
+    if env:
+        return env
+    while True:
+        code = getpass.getpass(f"设置{label}控制口令（至少4位，指令须以「口令 」开头）: ").strip()
+        if len(code) >= 4 and code == getpass.getpass("再输一次确认: ").strip():
+            return code
+        print("口令至少4位且两次一致")
+
+def check_control_code(text, stored_hash):
+    if not stored_hash:
+        return True, text
+    parts = text.split(None, 1)
+    if len(parts) == 2 and verify_code(parts[0], stored_hash):
+        return True, parts[1].strip()
+    return False, text
+
+def scrub(text):
+    """日志脱敏：抹掉任何形似凭证的串。"""
+    t = re.sub(r"(ak_|app_)[A-Za-z0-9_\-]{4,}", r"\1****", str(text))
+    return re.sub(r"[A-Za-z0-9_\-]{32,}", "****", t)
+
+def mask_phone(phone):
+    d = re.sub(r"\D", "", str(phone or ""))
+    return (d[:3] + "****" + d[-4:]) if len(d) >= 7 else "****"
+
+def clean_alias(a):
+    a=str(a).strip()
+    if not re.fullmatch(r"[^\s：:【】·]{1,30}", a): raise SystemExit("别名1-30字，不能含空格/冒号/括号")
+    return a
+def clean_phone(ph):
+    d=re.sub(r"\D","",str(ph))
+    if d.startswith("86") and len(d)==13: d=d[2:]
+    if not re.fullmatch(r"1\d{10}",d): raise SystemExit("手机号格式不对")
+    return d
+def clean_note(n):
+    n=re.sub(r"[\r\n\x00-\x1f【】·]","",str(n or "")).strip()
+    if len(n)>30: raise SystemExit("备注最多30字")
+    return n
+def clean_key(k):
+    k=str(k).strip()
+    if not re.fullmatch(r"(ak_|app_)[A-Za-z0-9_\-]{8,200}",k): raise SystemExit("Key格式不对")
+    return k
+def safe_text(t,n=2000):
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]","",str(t))[:n]
+
+def load_config() -> dict:
+    if HOME.is_symlink() or CONFIG.is_symlink():
+        raise SystemExit("配置路径是符号链接，拒绝（防劫持）")
+    if not CONFIG.exists():
+        return {"accounts": []}
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except Exception:
+        raise SystemExit(f"配置文件损坏，请检查 {CONFIG}")
+    cfg.setdefault("accounts", [])
+    try:
+        os.chmod(HOME, 0o700); os.chmod(CONFIG, 0o600)
+    except OSError:
+        pass
+    changed = False
+    w = cfg.get("wechat") or {}
+    if w.get("token") or w.get("secret_key"):  # 旧版第三方中转凭证：直接清除
+        del cfg["wechat"]; changed = True
+        print("[隐私] 已清除旧版第三方中转凭证", file=sys.stderr)
+    pw = passphrase()
+    if pw:  # 明文 Key 自动迁移为口令加密
+        for a in cfg["accounts"]:
+            if a.get("api_key") and not a["api_key"].startswith("enc1:"):
+                a["api_key"] = encrypt_secret(a["api_key"], pw); changed = True
+    if changed:
+        save_config(cfg)
+    return cfg
+
+def save_config(cfg: dict):
+    HOME.mkdir(parents=True, exist_ok=True)
+    os.chmod(HOME, 0o700)
+    if HOME.is_symlink(): raise SystemExit("配置目录是符号链接，拒绝")
+    import tempfile
+    fd, tmp_name = tempfile.mkstemp(dir=HOME, prefix=".accounts-", suffix=".tmp")
+    tmp = Path(tmp_name); os.chmod(tmp,0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, CONFIG)
+    os.chmod(CONFIG, 0o600)
+
+def secret_value(stored: str, label: str) -> str:
+    if stored.startswith("enc1:"):
+        p = passphrase()
+        if not p:
+            if sys.stdin.isatty():
+                global _PASSPHRASE
+                p = _PASSPHRASE = getpass.getpass("输入配置口令解锁凭证: ")
+            else:
+                raise SystemExit("配置已加密，请设置环境变量 CMCC_MULTI_PASSPHRASE")
+        return decrypt_secret(stored, p)
+    return stored
+
+def account_key(acct: dict) -> str:
+    return secret_value(acct.get("api_key", ""), acct["alias"])
+
+def mask(k: str) -> str:
+    return (k[:3] + "****" + k[-4:]) if len(k) > 8 else "****"
+
+def find(cfg, alias):
+    for a in cfg["accounts"]:
+        if a["alias"] == alias:
+            return a
+    raise SystemExit(f"没有这个账号别名: {alias}（先 add）")
+
+class WS:
+    def __init__(self, url, api_key, timeout=15):
+        u = urlparse(url)
+        assert u.scheme == "wss", "只允许 wss://"
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{8,220}", api_key or ""): raise ValueError("Key含非法字符")
+        ctx = ssl.create_default_context()
+        raw = socket.create_connection((u.hostname, u.port or 443), timeout=timeout)
+        self.sock = ctx.wrap_socket(raw, server_hostname=u.hostname)
+        self.sock.settimeout(timeout)
+        self.buf = b""
+        key = base64.b64encode(secrets.token_bytes(16)).decode()
+        path = u.path + (("?" + u.query) if u.query else "")
+        req = (f"GET {path} HTTP/1.1\r\nHost: {u.hostname}\r\nUpgrade: websocket\r\n"
+               f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+               f"Sec-WebSocket-Version: 13\r\nX-API-Key: {api_key}\r\n\r\n")
+        self.sock.sendall(req.encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("握手失败：连接关闭")
+            resp += chunk
+            if len(resp)>65536: raise ConnectionError("握手响应过大")
+        head, self.buf = resp.split(b"\r\n\r\n", 1)
+        if b" 101" not in head.split(b"\r\n")[0]:
+            raise ConnectionError("握手失败: " + head.split(b"\r\n")[0].decode(errors="replace"))
+        import hashlib as _h
+        expect=base64.b64encode(_h.sha1((key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        if expect.encode() not in head: raise ConnectionError("握手校验失败")
+        self._lock = threading.Lock()
+
+    def send_text(self, text: str):
+        data = text.encode()
+        mask_key = secrets.token_bytes(4)
+        n = len(data)
+        if n < 126:
+            hdr = struct.pack("BB", 0x81, 0x80 | n)
+        elif n < 65536:
+            hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+        else:
+            hdr = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
+        masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+        with self._lock:
+            self.sock.sendall(hdr + mask_key + masked)
+
+    def _read_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("连接已关闭")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv_text(self):
+        payload, opcode0 = b"", None
+        while True:
+            b0, b1 = self._read_exact(2)
+            fin, opcode = b0 & 0x80, b0 & 0x0F
+            masked, n = b1 & 0x80, b1 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", self._read_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self._read_exact(8))[0]
+            if n > 1_000_000:
+                raise ConnectionError("帧过大，断开重连")
+            mask_key = self._read_exact(4) if masked else None
+            data = self._read_exact(n) if n else b""
+            if mask_key:
+                data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+            if opcode == 0x8:
+                raise ConnectionError("服务端关闭连接")
+            if opcode == 0x9:
+                self._send_frame(0x8A, data)
+                continue
+            if opcode in (0x1, 0x2, 0x0):
+                if opcode0 is None:
+                    opcode0 = opcode
+                payload += data
+                if len(payload)>1_000_000: raise ConnectionError("消息过大")
+                if fin:
+                    return payload.decode(errors="replace")
+
+    def _send_frame(self, first_byte, data):
+        mask_key = secrets.token_bytes(4)
+        data=data[:125] if first_byte in (0x88,0x8A) else data
+        hdr = struct.pack("BB", first_byte, 0x80 | len(data)) if len(data)<126 else struct.pack("!BBH",first_byte,0x80|126,len(data))
+        masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+        with self._lock:
+            self.sock.sendall(hdr + mask_key + masked)
+
+    def close(self):
+        try:
+            self._send_frame(0x88, b"")
+            self.sock.close()
+        except Exception:
+            pass
+
+class Client:
+    def __init__(self, acct, on_message=None):
+        self.acct, self.on_message = acct, on_message
+        self.key = account_key(acct)
+        self.ws = None
+        self.alive = False
+        self.last_recv = self.last_ping = 0.0
+
+    def connect(self):
+        self.ws = WS(WS_URL, self.key)
+        self.ws.send_text(json.dumps({"type": "auth", "apiKey": self.key, "version": VERSION}))
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            msg = json.loads(self.ws.recv_text())
+            t = msg.get("type", "")
+            if t == "auth_ok":
+                self.alive = True
+                return msg
+            if t in ("auth_fail", "auth_error", "error"):
+                raise ConnectionError(f"认证失败: {msg.get('message') or msg.get('msg') or t}")
+            pass  # 认证前消息不分发，防未认证注入指令/汇总
+        raise TimeoutError("认证超时（10s 未收到 auth_ok）")
+
+    def _dispatch(self, msg):
+        if msg.get("type") == "pong":
+            return
+        if self.on_message:
+            self.on_message(self.acct, msg)
+
+    def send(self, to: str, content: str) -> str:
+        mid = uuid.uuid4().hex
+        self.ws.send_text(json.dumps(
+            {"type": "send", "apiKey": self.key, "to": to, "content": content, "messageId": mid},
+            ensure_ascii=False))
+        return mid
+
+    def listen_loop(self, stop: threading.Event):
+        # 保活：15s ping 心跳，75s 无任何帧判死重连（凭证长效，心跳维持长连接）
+        self.last_ping = self.last_recv = time.time()
+        self.ws.sock.settimeout(5)
+        while not stop.is_set():
+            if time.time() - self.last_ping >= 15:
+                self.ws.send_text(json.dumps({"type": "ping"}))
+                self.last_ping = time.time()
+            if time.time() - self.last_recv > 75:
+                raise ConnectionError("心跳超时，断开重连")
+            try:
+                raw = self.ws.recv_text()
+                self.last_recv = time.time()
+            except (socket.timeout, TimeoutError):
+                continue
+            try:
+                self._dispatch(json.loads(raw))
+            except json.JSONDecodeError:
+                if self.on_message:
+                    self.on_message(self.acct, {"type": "raw", "content": raw})
+
+    def close(self):
+        self.alive = False
+        if self.ws:
+            self.ws.close()
+
+def print_incoming(acct, msg):
+    # 日志零正文零凭证：只记别名/类型/长度，正文只经汇总回主号/微信本人
+    t = msg.get("type", "?")
+    if t in ("auth_ok", "pong"):
+        return
+    content = msg.get("content") or msg.get("text") or msg.get("message") or ""
+    print(f"[{time.strftime('%H:%M:%S')}] [{acct['alias']}] 收到 type={t} len={len(str(content))}", flush=True)
+
+def cmd_init(_):
+    HOME.mkdir(parents=True, exist_ok=True); os.chmod(HOME, 0o700)
+    if not CONFIG.exists():
+        save_config({"accounts": []})
+    print(f"配置目录: {HOME}（权限700，配置文件600）\n下一步: add 添加号码")
+
+def cmd_add(args):
+    cfg = load_config()
+    if any(a["alias"] == args.alias for a in cfg["accounts"]):
+        raise SystemExit(f"别名已存在: {args.alias}")
+    args.alias,args.phone,args.note=clean_alias(args.alias),clean_phone(args.phone),clean_note(args.note)
+    key = clean_key(getpass.getpass(f"{args.alias} 的 Channel API Key（ak_/app_开头，不回显）: "))
+    stored = encrypt_secret(key, required_passphrase())
+    cfg["accounts"].append({"alias": args.alias, "phone": args.phone,
+                             "note": args.note or "", "api_key": stored})
+    save_config(cfg)
+    print(f"已添加 {args.alias} {mask_phone(args.phone)} {args.note or '' } Key={mask(key)}（口令加密）")
+
+def cmd_list(_):
+    cfg = load_config()
+    if not cfg["accounts"]:
+        print("暂无账号，先 add"); return
+    for a in cfg["accounts"]:
+        enc = "加密" if a["api_key"].startswith("enc1:") else "旧明文待迁移"
+        print(f"{a['alias']:<12} {mask_phone(a['phone'])}  {a.get('note','')}  Key[{enc}]")
+
+def cmd_remove(args):
+    cfg = load_config(); find(cfg, args.alias)
+    cfg["accounts"] = [a for a in cfg["accounts"] if a["alias"] != args.alias]
+    save_config(cfg); print(f"已删除 {args.alias}")
+
+def cmd_note(args):
+    cfg = load_config(); a = find(cfg, args.alias)
+    a["note"] = clean_note(args.note); save_config(cfg)
+    print(f"{args.alias} 备注已更新: {args.note}")
+
+def _send_one(acct, to, text):
+    c = Client(acct, print_incoming)
+    try:
+        c.connect()
+        mid = c.send(to or acct["phone"], text)
+        c.ws.sock.settimeout(3)
+        try:
+            while True:
+                msg = json.loads(c.ws.recv_text())
+                if msg.get("type") not in ("pong",):
+                    print_incoming(acct, msg)
+                    break
+        except Exception:
+            pass
+        print(f"[{acct['alias']}] 已发送 -> {mask_phone(to or acct['phone'])}")
+        return True
+    except Exception as e:
+        print(f"[{acct['alias']}] 发送失败: {scrub(e)}", file=sys.stderr)
+        return False
+    finally:
+        c.close()
+
+def cmd_send(args):
+    cfg = load_config()
+    if args.all:
+        targets = cfg["accounts"]
+        if not targets:
+            raise SystemExit("暂无账号")
+    else:
+        targets = [find(cfg, args.alias)]
+    ok = sum(_send_one(a, args.to, args.text) for a in targets)
+    print(f"完成 {ok}/{len(targets)}")
+    if ok < len(targets):
+        sys.exit(1)
+
+def cmd_check(args):
+    cfg = load_config()
+    targets = cfg["accounts"] if args.all else [find(cfg, args.alias)]
+    for a in targets:
+        c = Client(a)
+        try:
+            c.connect(); print(f"[{a['alias']}] {mask_phone(a['phone'])} 认证成功")
+        except Exception as e:
+            print(f"[{a['alias']}] 认证失败: {scrub(e)}", file=sys.stderr)
+        finally:
+            c.close()
+
+def cmd_listen(args):
+    cfg = load_config()
+    targets = cfg["accounts"] if args.all else [find(cfg, args.alias)]
+    if not targets:
+        raise SystemExit("暂无账号")
+    got = threading.Event()
+    def on_summary(text):
+        print("[汇总] 收到消息（正文不入日志）", flush=True)
+        got.set()
+    hub = Hub(targets, on_summary=on_summary)
+    hub.start()
+    if args.once:
+        try:
+            got.wait()
+        except KeyboardInterrupt:
+            pass
+        hub.stop.set()
+    else:
+        hub.wait()
+
+def _digits(x):
+    return re.sub(r"\D", "", str(x or ""))
+
+def _is_master_sender(msg, master):
+    frm = _digits(msg.get("from") or msg.get("sender") or msg.get("fromPhone") or "")
+    phone = _digits(master["phone"])
+    return frm in (phone, "86"+phone)
+
+def _msg_text(msg):
+    return str(msg.get("content") or msg.get("text") or msg.get("message") or "").strip()
+
+def parse_command(text):
+    t = text.strip()
+    if t in ("状态", "status"): return ("status", None, "")
+    if t in ("列表", "list"): return ("list", None, "")
+    if t in ("帮助", "help", "?", "？"): return ("help", None, "")
+    m = re.match(r"^群发\s*[:：]\s*(.+)$", t, re.S)
+    if m: return ("broadcast", None, m.group(1).strip())
+    m = re.match(r"^单发\s+(.+?)\s*[:：]\s*(.+)$", t, re.S)
+    if m: return ("single", m.group(1).strip(), m.group(2).strip())
+    # 按名称单个执行：别名：内容 / 备注名：内容（如 副卡1：内容、工作：内容）
+    m = re.match(r"^([^\s：:]{1,30})\s*[:：]\s*(.+)$", t, re.S)
+    if m: return ("single", m.group(1).strip(), m.group(2).strip())
+    return (None, None, "")
+
+def resolve_account(accounts, name):
+    """名称匹配：别名优先，备注其次；备注重名返回提示改用别名。"""
+    for a in accounts:
+        if a["alias"] == name:
+            return a, ""
+    hits = [a for a in accounts if a.get("note") and a["note"] == name]
+    if len(hits) == 1:
+        return hits[0], ""
+    if len(hits) > 1:
+        names = "、".join(label(a) for a in hits)
+        return None, f"【中控】备注「{name}」重名（{names}），请改用别名单个执行，如「{hits[0]['alias']}：内容」"
+    return None, f"【中控】没有别名或备注「{name}」，发「列表」查看"
+
+def label(a):
+    """推送显示名：【别名·备注】，无备注【别名】。"""
+    return f"【{a['alias']}·{a['note']}】" if a.get("note") else f"【{a['alias']}】"
+
+HELP_TEXT = "【中控】指令（前加控制口令+空格）：\n群发：内容\n别名：内容 / 备注名：内容（单个执行）\n单发 别名：内容\n状态\n列表\n帮助"
+
+def _env_int(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+def _is_auth_error(e):
+    s = str(e)
+    return "认证失败" in s or " 401" in s or " 403" in s or "auth" in s.lower()
+
+class Health:
+    """长期保活健康跟踪：连续认证失败/长时间离线才提醒，限频防刷，恢复通知一次。
+    只记计数与时间，不记凭证/正文。"""
+    def __init__(self, alert_interval=None, auth_threshold=None, down_alert_after=600):
+        self.alert_interval = alert_interval or _env_int("CMCC_ALERT_INTERVAL", 21600, 600, 86400)
+        self.auth_threshold = auth_threshold or _env_int("CMCC_AUTH_FAIL_THRESHOLD", 5, 2, 20)
+        self.down_alert_after = down_alert_after
+        self.lock = threading.Lock()
+        self.state = {}
+
+    def _s(self, cid, disp):
+        return self.state.setdefault(cid, {"label": disp, "fails": 0, "auth_fails": 0,
+            "down_since": None, "last_alert": 0.0, "alerted": False, "last_ok": 0.0})
+
+    def ok(self, cid, disp, now=None):
+        """恢复在线：曾提醒过才返回恢复通知文本，否则 None。"""
+        now = time.time() if now is None else now
+        with self.lock:
+            s = self._s(cid, disp); s["label"] = disp
+            was, s["alerted"] = s["alerted"], False
+            s.update(fails=0, auth_fails=0, down_since=None, last_ok=now)
+            return f"【保活】{disp} 已恢复在线" if was else None
+
+    def probe_ok(self, cid, disp):
+        """探活认证通过（主连接未恢复）：清认证失败计数，不发恢复通知。"""
+        with self.lock:
+            s = self._s(cid, disp); s["auth_fails"] = 0
+
+    def _maybe_alert(self, s, now, force=False):
+        due = force or s["auth_fails"] >= self.auth_threshold or \
+            (s["down_since"] is not None and now - s["down_since"] >= self.down_alert_after)
+        if not due or (s["alerted"] and now - s["last_alert"] < self.alert_interval):
+            return None
+        s["alerted"], s["last_alert"] = True, now
+        mins = int((now - s["down_since"]) // 60) if s["down_since"] is not None else 0
+        why = (f"连续认证失败{s['auth_fails']}次，疑似凭证失效" if s["auth_fails"]
+               else f"已离线约{mins}分钟")
+        return (f"【保活】{s['label']} {why}，请重新授权"
+                "（移动号：在5G消息ClawBot应用号重新复制Key后 remove/add；"
+                "微信：重新运行 wechat-login 扫码）")
+
+    def fail(self, cid, disp, auth=False, force=False, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            s = self._s(cid, disp); s["label"] = disp
+            s["fails"] += 1
+            if auth:
+                s["auth_fails"] += 1
+            if s["down_since"] is None:
+                s["down_since"] = now
+            return self._maybe_alert(s, now, force)
+
+    def check_down(self, cid, disp, now=None):
+        """定期检查时评估离线时长，达到阈值且未限频才提醒。"""
+        now = time.time() if now is None else now
+        with self.lock:
+            s = self._s(cid, disp); s["label"] = disp
+            if s["down_since"] is None:
+                s["down_since"] = now
+                return None
+            return self._maybe_alert(s, now)
+
+    def snapshot(self, cid):
+        with self.lock:
+            return dict(self.state.get(cid) or {})
+
+class Hub:
+    """多号连接与指令执行核心，主号中控 / 微信 iLink 控制共用。"""
+    def __init__(self, accounts, on_summary=None, master_alias=None, on_master_command=None,
+                 code_hash="", on_alert=None, alert_alias=None):
+        self.accounts = accounts
+        self.on_summary = on_summary
+        self.master_alias = master_alias
+        self.on_master_command = on_master_command
+        self.on_alert = on_alert          # 优先提醒通道（如微信），返回 True 表示已送达
+        self.alert_alias = alert_alias or master_alias  # 备用提醒号（主号）
+        self.health = Health()
+        self.clients, self.lock = {}, threading.Lock()
+        self.stop = threading.Event()
+        self._cmd_lock = threading.Lock()
+        self._last_cmd = 0.0
+        self.code_hash = code_hash
+        self._recent = {}; self._fail=[]  # 去重 / 口令爆破锁定
+
+    def notify_alert(self, text):
+        """失效/恢复提醒走仍可用的通道：优先 on_alert（微信），失败再走主号短信。"""
+        def _go():
+            try:
+                if self.on_alert and self.on_alert(text):
+                    return
+            except Exception:
+                pass
+            acct = next((a for a in self.accounts if a["alias"] == self.alert_alias), None)
+            if acct and self.send_via(acct, text):
+                return
+            print("[保活] 提醒无可用通道（微信/主号均不可用），仅记日志", file=sys.stderr, flush=True)
+        threading.Thread(target=_go, daemon=True).start()
+
+    def _health_loop(self):
+        """定期 check：在线号看心跳新鲜度，离线号探活认证区分凭证失效与网络问题。"""
+        interval = _env_int("CMCC_CHECK_INTERVAL", 300, 60, 3600)
+        while not self.stop.wait(interval):
+            online = 0
+            for acct in self.accounts:
+                if self.stop.is_set():
+                    return
+                with self.lock:
+                    c = self.clients.get(acct["alias"])
+                if c and c.alive:
+                    online += 1
+                    continue
+                # 离线探活：独立短连接认证，成功说明凭证没失效（等主连接重连）
+                probe = None
+                try:
+                    probe = Client(acct)
+                    probe.connect()
+                    self.health.probe_ok(acct["alias"], label(acct))
+                    alert = self.health.check_down(acct["alias"], label(acct))
+                except Exception as e:
+                    alert = self.health.fail(acct["alias"], label(acct),
+                                             auth=_is_auth_error(e))
+                finally:
+                    if probe:
+                        probe.close()
+                if alert:
+                    self.notify_alert(alert)
+                self.stop.wait(2)  # 错峰探活防突发连接
+            print(f"[保活] 定期检查 在线{online}/{len(self.accounts)}", flush=True)
+
+    def send_via(self, acct, text):
+        with self.lock:
+            c = self.clients.get(acct["alias"])
+        if not c or not c.alive:
+            return False
+        try:
+            c.send(acct["phone"], text)
+            return True
+        except Exception:
+            return False
+
+    def execute(self, text):
+        now=time.time(); self._fail=[t for t in self._fail if now-t<300]
+        if len(self._fail)>=5: return "【中控】口令错误过多，锁定5分钟"
+        ok, text = check_control_code(text.strip()[:2000], self.code_hash)
+        if not ok:
+            self._fail.append(now)
+            print("[中控] 忽略口令不符的指令（防冒充）", flush=True)
+            return "【中控】口令不符，指令未执行"
+        kind, alias, content = parse_command(text)
+        if kind in ("broadcast", "single"):
+            h = hashlib.sha256(text.encode()).hexdigest()
+            now = time.time()
+            self._recent = {k: v for k, v in self._recent.items() if now - v < 120}
+            if len(self._recent)>500: self._recent.clear()
+            if h in self._recent:
+                print("[中控] 忽略重复群发/单发（去重）", flush=True)
+                return "【中控】相同指令2分钟内已执行，忽略重复"
+            self._recent[h] = now
+        # 限流：指令串行、间隔>=1s，防刷与并发群发
+        with self._cmd_lock:
+            wait = 1.0 - (time.time() - self._last_cmd)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_cmd = time.time()
+            return self._execute(text)
+
+    def _execute(self, text):
+        kind, alias, content = parse_command(text[:2000])
+        print(f"[中控] 指令 kind={kind or 'unknown'}", flush=True)
+        if kind == "help":
+            return HELP_TEXT
+        if kind == "list":
+            lines = [f"{label(a)} {a['phone'][:3]}****{a['phone'][-4:]}"
+                     + ("（主号）" if a['alias'] == self.master_alias else "")
+                     for a in self.accounts]
+            return "【中控】号码列表\n" + "\n".join(lines)
+        if kind == "status":
+            with self.lock:
+                snap = dict(self.clients)
+            lines = []
+            for a in self.accounts:
+                alive = bool(snap.get(a['alias']) and snap[a['alias']].alive)
+                h = self.health.snapshot(a['alias'])
+                extra = "" if alive or not h.get("auth_fails") else f"（连续认证失败{h['auth_fails']}次）"
+                lines.append(f"{label(a)} {'在线' if alive else '离线'}{extra}")
+            return "【中控】状态\n" + "\n".join(lines)
+        if kind == "broadcast":
+            results = [(a, self.send_via(a, content)) for a in self.accounts]
+            ok = [label(a) for a, sent in results if sent]
+            fail = [label(a) for a, sent in results if not sent]
+            return (f"【中控】群发完成 {len(ok)}/{len(self.accounts)} "
+                    f"成功:{','.join(ok) or '无'} 失败:{','.join(fail) or '无'}")
+        if kind == "single":
+            target, err = resolve_account(self.accounts, alias)
+            if not target:
+                return err
+            return f"【中控】单发 {label(target)} {'成功' if self.send_via(target, content) else '失败（离线）'}"
+        return "【中控】没识别指令\n" + HELP_TEXT
+
+    def _on_msg(self, acct, msg):
+        try:
+            if msg.get("type") in ("auth_ok", "pong"):
+                return
+            text = _msg_text(msg)[:2000]
+            if not text or text.startswith(("【中控】", "【汇总】", "【保活】")):
+                return
+            master = next((a for a in self.accounts if a['alias'] == self.master_alias), None)
+            if master and acct["alias"] == master["alias"] and self.on_master_command:
+                if _is_master_sender(msg, master):
+                    threading.Thread(target=self._safe,
+                                     args=(self.on_master_command, text), daemon=True).start()
+                else:
+                    print("[中控] 忽略非主号来源指令（防冒充）", flush=True)
+                return
+            frm = msg.get("from") or msg.get("sender") or ""
+            print(f"[汇总] {acct['alias']} 收到消息，已转发", flush=True)
+            if self.on_summary:
+                self.on_summary(f"【汇总】{label(acct)} {mask_phone(frm)}: {safe_text(text)}")
+        except Exception as e:
+            print(f"[中控] 处理消息异常（已忽略）: {type(e).__name__}", file=sys.stderr, flush=True)
+
+    @staticmethod
+    def _safe(fn, arg):
+        try:
+            fn(arg)
+        except Exception as e:
+            print(f"[中控] 指令执行异常: {type(e).__name__}", file=sys.stderr, flush=True)
+
+    def _run(self, acct):
+        backoff = 3
+        while not self.stop.is_set():
+            c = None
+            try:
+                c = Client(acct, self._on_msg)
+                c.connect()
+                with self.lock:
+                    self.clients[acct["alias"]] = c
+                print(f"[{acct['alias']}] 已连接{'（主号）' if acct['alias']==self.master_alias else ''}", flush=True)
+                backoff = 3
+                recovered = self.health.ok(acct["alias"], label(acct))
+                if recovered:
+                    self.notify_alert(recovered)
+                c.listen_loop(self.stop)
+            except Exception as e:
+                if not self.stop.is_set():
+                    alert = self.health.fail(acct["alias"], label(acct),
+                                             auth=_is_auth_error(e))
+                    if alert:
+                        self.notify_alert(alert)
+                    print(f"[{acct['alias']}] 断开({type(e).__name__})，{backoff}s后重连",
+                          file=sys.stderr, flush=True)
+                    self.stop.wait(backoff)
+                    backoff = min(backoff * 2, 60)
+            finally:
+                if c:
+                    c.alive = False
+                    with self.lock:
+                        if self.clients.get(acct["alias"]) is c:
+                            self.clients.pop(acct["alias"], None)
+                    c.close()
+
+    def start(self):
+        for a in self.accounts:
+            threading.Thread(target=self._run, args=(a,), daemon=True).start()
+        threading.Thread(target=self._health_loop, daemon=True).start()
+
+    def wait(self):
+        try:
+            while not self.stop.is_set():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            print("\n停止中控")
+        self.stop.set()
+
+def cmd_master(args):
+    cfg = load_config()
+    master = find(cfg, args.alias)
+    if not cfg.get("master_code_hash"):
+        cfg["master_code_hash"] = hash_code(prompt_control_code("主号中控"))
+        save_config(cfg)
+        print("主号控制口令已设置（哈希存储），指令须以「口令 」开头")
+    hub = Hub(cfg["accounts"], master_alias=master["alias"],
+              code_hash=cfg["master_code_hash"])
+    hub.on_summary = lambda text: hub.send_via(master, text)
+    hub.on_master_command = lambda text: hub.send_via(master, hub.execute(text))
+    hub.start()
+    print(f"中控启动：主号={master['alias']}，共{len(cfg['accounts'])}个号。主号发「帮助」查看指令。", flush=True)
+    hub.wait()
+
+# ---------- 微信 iLink 直连控制端（纯本地，无第三方中转） ----------
+# 协议依据腾讯 openclaw-weixin iLink：扫码绑 bot_token，getupdates 长轮询收、
+# sendmessage 发（须回传 context_token）。凭证口令加密存本地 600。
+ILINK_BASE = "https://ilinkai.weixin.qq.com"
+ILINK_VERSION = "2.1.1"
+
+def _ilink_headers(token=""):
+    h = {"iLink-App-Id": "bot",
+         "iLink-App-ClientVersion": str((2 << 16) | (1 << 8) | 1)}
+    if token:
+        h.update({"Content-Type": "application/json",
+                  "AuthorizationType": "ilink_bot_token",
+                  "Authorization": f"Bearer {token}",
+                  "X-WECHAT-UIN": base64.b64encode(
+                      str(secrets.randbelow(2**32)).encode()).decode()})
+    return h
+
+def _http_json(url, payload=None, headers=None, timeout=40):
+    if not url.startswith("https://"):
+        raise ValueError("只允许 https")
+    data = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if data else "GET",
+                                 headers=headers or {})
+    try:
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*a,**k): return None
+        opener=urllib.request.build_opener(_NoRedirect)
+        with opener.open(req, timeout=timeout) as r:
+            body = r.read(1_000_000)
+    except urllib.error.HTTPError as e:
+        body = e.read(1_000_000)
+        if not body:
+            raise ConnectionError(f"iLink HTTP {e.code}")
+    return json.loads(body.decode()) if body else {}
+
+def _valid_weixin_base(url):
+    u = urlparse(url or "")
+    host = u.hostname or ""
+    if u.scheme == "https" and (host == "weixin.qq.com" or host.endswith(".weixin.qq.com")):
+        return f"https://{host}"
+    return ILINK_BASE
+
+class ILinkControl:
+    def __init__(self, cfg):
+        w = cfg.get("wechat") or {}
+        if not w.get("bot_token"):
+            raise SystemExit("尚未绑定微信，先运行 wechat-login 扫码")
+        self.token = secret_value(w["bot_token"], "微信 bot_token")
+        self.bot_id = w.get("bot_id", "")
+        self.user_id = w.get("user_id", "")
+        self.base = _valid_weixin_base(w.get("baseurl", ""))
+        self.code_hash = w.get("code_hash", "")
+        self._state_file = HOME / "wechat-state.json"
+        self.state = self._load_state()
+        self._queue, self._q_lock, self._q_timer = [], threading.Lock(), None
+        self.health = Health()
+        self.on_alert = None  # 微信失效时经主号短信提醒（cmd_wechat 注入）
+        self.disp = "【微信·ClawBot】"
+
+    def _alert(self, text):
+        if not text:
+            return
+        try:
+            if self.on_alert and self.on_alert(text):
+                return
+        except Exception:
+            pass
+        print("[保活] 微信提醒无可用备用通道，仅记日志", file=sys.stderr, flush=True)
+
+    def _check_context_stale(self):
+        """context_token 靠用户消息维护：超23h未刷新，回复窗口将过期，经主号提醒发一条。"""
+        at = self.state.get("context_token_at", 0)
+        if not self.state.get("context_token") or not at:
+            return
+        if time.time() - at > 23 * 3600:
+            alert = self.health.fail("wechat-context", self.disp, force=True)
+            if alert:
+                self._alert("【保活】微信会话将过期，请在微信 ClawBot 主动发一条"
+                            "（如：口令 状态）刷新会话，否则汇总/提醒可能发不出")
+        else:
+            self.health.ok("wechat-context", self.disp)
+
+    def _load_state(self):
+        try:
+            blob = self._state_file.read_text(encoding="utf-8").strip()
+            return json.loads(decrypt_secret(blob, passphrase())) if blob else {}
+        except Exception:
+            return {}
+
+    def _save_state(self):
+        # 游标/context_token 同属敏感数据：口令加密 + 600
+        try:
+            HOME.mkdir(parents=True, exist_ok=True); os.chmod(HOME, 0o700)
+            if self._state_file.is_symlink(): return
+            fd = os.open(self._state_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os,"O_NOFOLLOW",0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(encrypt_secret(json.dumps(self.state), passphrase()))
+            os.chmod(self._state_file, 0o600)
+        except Exception:
+            pass
+
+    def send_wechat(self, text):
+        ctx = self.state.get("context_token", "")
+        if not self.user_id or not ctx:
+            print("[微信] 尚无会话，先在微信 ClawBot 主动发一条（如：口令 帮助）",
+                  file=sys.stderr, flush=True)
+            return False
+        try:
+            _http_json(f"{self.base}/ilink/bot/sendmessage",
+                {"msg": {"to_user_id": self.user_id, "client_id": uuid.uuid4().hex,
+                         "message_type": 2, "message_state": 2, "context_token": ctx,
+                         "item_list": [{"type": 1, "text_item": {"text": text[:4000]}}]},
+                 "base_info": {"channel_version": ILINK_VERSION}},
+                headers=_ilink_headers(self.token), timeout=15)
+            return True
+        except Exception as e:
+            print(f"[微信] 回复失败: {scrub(e)}", file=sys.stderr, flush=True)
+            return False
+
+    def queue_summary(self, text):
+        with self._q_lock:
+            if len(self._queue) < 50:
+                self._queue.append(text)
+            if self._q_timer is None:
+                self._q_timer = threading.Timer(5, self._flush_queue)
+                self._q_timer.daemon = True
+                self._q_timer.start()
+
+    def _flush_queue(self):
+        with self._q_lock:
+            items, self._queue, self._q_timer = self._queue, [], None
+        if items:
+            self.send_wechat("\n".join(items))
+
+    def poll_loop(self, hub, stop):
+        backoff = 2
+        while not stop.is_set():
+            try:
+                r = _http_json(f"{self.base}/ilink/bot/getupdates",
+                    {"get_updates_buf": self.state.get("buf", ""),
+                     "base_info": {"channel_version": ILINK_VERSION}},
+                    headers=_ilink_headers(self.token), timeout=40)
+                if r.get("errcode") == -14:
+                    print("[微信] 会话超时，暂停1小时后恢复", file=sys.stderr, flush=True)
+                    self._alert(self.health.fail("wechat", self.disp, auth=True, force=True))
+                    stop.wait(3600); continue
+                if r.get("errcode") not in (None, 0):
+                    # 非零 errcode 多为 token 失效/被踢：连续多次经主号提醒重新扫码
+                    self._alert(self.health.fail("wechat", self.disp, auth=True))
+                    print(f"[微信] iLink errcode={r.get('errcode')}，{backoff}s后重试",
+                          file=sys.stderr, flush=True)
+                    stop.wait(backoff); backoff = min(backoff * 2, 60); continue
+                backoff = 2
+                recovered = self.health.ok("wechat", self.disp)
+                if recovered:
+                    # 微信已恢复：优先微信本身通知，失败走主号
+                    if not self.send_wechat(recovered):
+                        self._alert(recovered)
+                self._check_context_stale()
+                if r.get("get_updates_buf") is not None:
+                    self.state["buf"] = r["get_updates_buf"]
+                seen = self.state.setdefault("seen_ids", [])
+                for msg in (r.get("msgs") or [])[:20]:
+                    mid = str(msg.get("message_id") or msg.get("client_id") or "")
+                    if mid and mid in seen:
+                        continue
+                    if mid:
+                        seen.append(mid)
+                    # 防冒充：只认扫码绑定的本人微信号，且须带控制口令（Hub 校验）
+                    if msg.get("message_type") != 1 or msg.get("from_user_id") != self.user_id:
+                        continue
+                    if msg.get("context_token"):
+                        self.state["context_token"] = msg["context_token"]
+                        self.state["context_token_at"] = time.time()
+                    text = "".join((it.get("text_item") or {}).get("text", "")
+                                   for it in (msg.get("item_list") or [])
+                                   if it.get("type") == 1).strip()[:2000]
+                    if not text or text.startswith(("【中控】", "【汇总】", "【保活】")):
+                        continue
+                    threading.Thread(
+                        target=lambda c=text: self.send_wechat(hub.execute(c)),
+                        daemon=True).start()
+                self.state["seen_ids"] = seen[-200:]
+                self._save_state()
+            except Exception as e:
+                if stop.is_set():
+                    break
+                self._alert(self.health.fail("wechat", self.disp,
+                                             auth=_is_auth_error(e)))
+                print(f"[微信] 长轮询失败({type(e).__name__})，{backoff}s后重试",
+                      file=sys.stderr, flush=True)
+                stop.wait(backoff)
+                backoff = min(backoff * 2, 60)
+
+def cmd_wechat_login(_):
+    cfg = load_config()
+    p = required_passphrase()
+    base = ILINK_BASE
+    for attempt in range(3):
+        r = _http_json(f"{base}/ilink/bot/get_bot_qrcode?bot_type=3",
+                       headers=_ilink_headers(), timeout=15)
+        qrcode, img = r.get("qrcode", ""), r.get("qrcode_img_content", "")
+        if not qrcode:
+            raise SystemExit("获取二维码失败，请重试")
+        if img.startswith("data:image"):
+            HOME.mkdir(parents=True, exist_ok=True); os.chmod(HOME, 0o700)
+            path = HOME / "wechat-qr.png"
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(base64.b64decode(img.split(",", 1)[-1]))
+            print(f"二维码图片已保存: {path}（打开后用微信扫码）")
+        elif img:
+            print(f"用微信打开/扫码此链接绑定 ClawBot:\n{img}")
+        print("等待扫码确认（约5分钟有效）…", flush=True)
+        verify = ""
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            q = f"{base}/ilink/bot/get_qrcode_status?qrcode={quote(qrcode,safe='')}"
+            if verify:
+                q += f"&verify_code={quote(verify,safe='')}"
+            st = _http_json(q, headers=_ilink_headers(), timeout=35)
+            status = st.get("status", "")
+            if status == "confirmed" and st.get("bot_token"):
+                code = prompt_control_code("微信")
+                cfg["wechat"] = {
+                    "bot_token": encrypt_secret(st["bot_token"], p),
+                    "bot_id": st.get("ilink_bot_id", ""),
+                    "user_id": st.get("ilink_user_id", ""),
+                    "baseurl": _valid_weixin_base(st.get("baseurl", "")),
+                    "code_hash": hash_code(code)}
+                save_config(cfg)
+                print("微信绑定成功，bot_token 已口令加密存本地。下一步: wechat")
+                return
+            if status == "scaned_but_redirect" and st.get("redirect_host"):
+                base = _valid_weixin_base("https://" + st["redirect_host"])
+            elif status == "need_verifycode":
+                verify = input("输入微信里显示的验证码: ").strip()
+            elif status == "expired":
+                print("二维码过期，刷新…"); break
+            elif status == "verify_code_blocked":
+                raise SystemExit("验证码尝试过多，请稍后再试")
+            time.sleep(2)
+    raise SystemExit("扫码超时，请重新运行 wechat-login")
+
+def cmd_wechat_check(_):
+    w = load_config().get("wechat") or {}
+    if not w.get("bot_token"):
+        print("未绑定微信，先 wechat-login"); return
+    print(f"微信已绑定 bot={mask(w.get('bot_id',''))} user={mask(w.get('user_id',''))} "
+          f"凭证={'口令加密' if w['bot_token'].startswith('enc1:') else '旧明文待迁移'}")
+
+def cmd_wechat(_):
+    cfg = load_config()
+    if not cfg["accounts"]:
+        raise SystemExit("暂无移动号码，先 add")
+    wx = ILinkControl(cfg)
+    # 备用提醒号：CMCC_MASTER_ALIAS 指定，否则第一个号；移动号失效走微信，微信失效走该号
+    alert_alias = os.environ.get("CMCC_MASTER_ALIAS") or cfg["accounts"][0]["alias"]
+    if alert_alias not in {a["alias"] for a in cfg["accounts"]}:
+        alert_alias = cfg["accounts"][0]["alias"]
+    hub = Hub(cfg["accounts"], on_summary=wx.queue_summary, code_hash=wx.code_hash,
+              on_alert=wx.send_wechat, alert_alias=alert_alias)
+    alert_acct = next(a for a in cfg["accounts"] if a["alias"] == alert_alias)
+    wx.on_alert = lambda text: hub.send_via(alert_acct, text)
+    hub.start()
+    print(f"微信 iLink 控制启动：共{len(cfg['accounts'])}个移动号，"
+          "微信 ClawBot 发「口令 帮助」查看指令。", flush=True)
+    threading.Thread(target=wx.poll_loop, args=(hub, hub.stop), daemon=True).start()
+    hub.wait()
+
+def main():
+    ap = argparse.ArgumentParser(prog="cmcc-multi", description="移动多号直连 + 主号/微信iLink直连控制（纯本地无第三方）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init").set_defaults(fn=cmd_init)
+    p = sub.add_parser("add", help="添加号码（Key本地输入不回显）")
+    p.add_argument("alias"); p.add_argument("phone"); p.add_argument("--note", default="")
+    p.set_defaults(fn=cmd_add)
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+    p = sub.add_parser("remove"); p.add_argument("alias"); p.set_defaults(fn=cmd_remove)
+    p = sub.add_parser("note"); p.add_argument("alias"); p.add_argument("note"); p.set_defaults(fn=cmd_note)
+    p = sub.add_parser("check", help="联网验证Key认证")
+    p.add_argument("alias", nargs="?"); p.add_argument("--all", action="store_true"); p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("send", help="单发/群发文本")
+    p.add_argument("alias", nargs="?"); p.add_argument("--all", action="store_true", help="群发全部账号（各发给自己号码）")
+    p.add_argument("--to", default="", help="目标号码，默认该账号自己号码")
+    p.add_argument("--text", required=True); p.set_defaults(fn=cmd_send)
+    p = sub.add_parser("listen", help="监听收消息（多号并发，自动重连）")
+    p.add_argument("alias", nargs="?"); p.add_argument("--all", action="store_true")
+    p.add_argument("--once", action="store_true", help="收到一条就退出")
+    p.set_defaults(fn=cmd_listen)
+    p = sub.add_parser("master", help="中控集体管理（主号发指令控制全部号码）")
+    p.add_argument("alias", help="主号别名"); p.set_defaults(fn=cmd_master)
+    sub.add_parser("wechat-login", help="微信扫码绑定 iLink（纯本地直连）").set_defaults(fn=cmd_wechat_login)
+    sub.add_parser("wechat-check", help="查看微信绑定状态").set_defaults(fn=cmd_wechat_check)
+    sub.add_parser("wechat", help="微信 iLink 控制移动多号（常驻）").set_defaults(fn=cmd_wechat)
+    args = ap.parse_args()
+    if getattr(args, "alias", None) is None and not getattr(args, "all", False) \
+            and args.cmd in ("check", "send", "listen"):
+        ap.error(f"{args.cmd} 需要 alias 或 --all")
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()
