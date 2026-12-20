@@ -797,6 +797,12 @@ class Hub:
 # 语音接听仍走无忧行官方 App（SIP/Juphoon 语音栈不在本工具内重实现，避免闭源库与
 # AGPL 代码引入）。默认不开 Telegram/Bark 等第三方推送；管理/桥接面只听 127.0.0.1。
 WYX_OFFICIAL_HOST = "app3.jegotrip.com.cn"  # 无忧行官方接口域名（硬编码防劫持）
+WYX_API_BASE = f"https://{WYX_OFFICIAL_HOST}/api/"
+# 完全托管：手机号+短信验证码登录换 HTTP token（不存密码），token 口令加密。
+# 官方接口带私有签名+AES信封，常量随App版本轮换且属第三方实现细节：不内置/不抄
+# AGPL 项目常量，用户用 wyx-import-constants 从自己官方App提取后本地加密导入，
+# 或用 CMCC_WYX_* 环境变量注入。短信/来电监听是 Juphoon Router 私有协议（非标准
+# SIP），本工具经本机事件桥汇总并提供网页接听入口，不引入闭源库。
 WYX_BRIDGE_PORT = 18765
 
 def wyx_cfg(cfg):
@@ -839,13 +845,265 @@ def apply_wyx_event(cfg, alias, kind, frm, text=""):
         w["hosting"] = "on"  # 能收到托管事件即视为托管中
     return format_wyx_event(cfg["accounts"], alias, kind, frm, text)
 
+
+# --- AES-ECB 纯标准库实现（官方信封需要，零第三方依赖） ---
+def _gf_mul(a,b):
+    r=0
+    while b:
+        if b&1: r^=a
+        a=((a<<1)^27)&255 if a&128 else a<<1; b>>=1
+    return r
+def _aes_tables():
+    sbox=[]
+    for x in range(256):
+        inv=0 if x==0 else next(y for y in range(1,256) if _gf_mul(x,y)==1)
+        y=inv
+        for i in range(1,5): y^=((inv<<i)|(inv>>(8-i)))&255
+        sbox.append((y^99)&255)
+    inv=[0]*256
+    for i,v in enumerate(sbox): inv[v]=i
+    return sbox,inv
+_SBOX,_INV=_aes_tables()
+def _xtime(a): return ((a<<1)^27)&255 if a&128 else a<<1
+def _gmul(a,b):
+    r=0
+    while b:
+        if b&1: r^=a
+        a=_xtime(a); b>>=1
+    return r
+def _aes_keys(key):
+    nk=len(key)//4; nr=nk+6; w=[list(key[i:i+4]) for i in range(0,len(key),4)]; rcon=1
+    while len(w)<4*(nr+1):
+        t=list(w[-1])
+        if len(w)%nk==0:
+            t=[_SBOX[t[1]]^rcon,_SBOX[t[2]],_SBOX[t[3]],_SBOX[t[0]]]; rcon=_xtime(rcon)
+        elif nk>6 and len(w)%nk==4:
+            t=[_SBOX[x] for x in t]
+        w.append([a^b for a,b in zip(w[-nk],t)])
+    return [[w[4*r+c][row] for c in range(4) for row in range(4)] for r in range(nr+1)]
+def _aes_block(block,key,decrypt=False):
+    rks=_aes_keys(key); st=list(block)  # st[c*4+r]
+    def addr(rk):
+        for i in range(16): st[i]^=rk[i]
+    def shift(inv=False):
+        old=st[:]
+        for r in range(4):
+            for c in range(4):
+                src=(c-r)%4 if inv else (c+r)%4
+                st[c*4+r]=old[src*4+r]
+    def mix(inv=False):
+        for c in range(4):
+            a=st[c*4:c*4+4]
+            if not inv:
+                st[c*4:c*4+4]=[_gmul(a[0],2)^_gmul(a[1],3)^a[2]^a[3],
+                    a[0]^_gmul(a[1],2)^_gmul(a[2],3)^a[3],
+                    a[0]^a[1]^_gmul(a[2],2)^_gmul(a[3],3),
+                    _gmul(a[0],3)^a[1]^a[2]^_gmul(a[3],2)]
+            else:
+                st[c*4:c*4+4]=[_gmul(a[0],14)^_gmul(a[1],11)^_gmul(a[2],13)^_gmul(a[3],9),
+                    _gmul(a[0],9)^_gmul(a[1],14)^_gmul(a[2],11)^_gmul(a[3],13),
+                    _gmul(a[0],13)^_gmul(a[1],9)^_gmul(a[2],14)^_gmul(a[3],11),
+                    _gmul(a[0],11)^_gmul(a[1],13)^_gmul(a[2],9)^_gmul(a[3],14)]
+    if not decrypt:
+        addr(rks[0])
+        for rk in rks[1:-1]:
+            for i in range(16): st[i]=_SBOX[st[i]]
+            shift(); mix(); addr(rk)
+        for i in range(16): st[i]=_SBOX[st[i]]
+        shift(); addr(rks[-1])
+    else:
+        addr(rks[-1])
+        for rk in reversed(rks[1:-1]):
+            shift(True)
+            for i in range(16): st[i]=_INV[st[i]]
+            addr(rk); mix(True)
+        shift(True)
+        for i in range(16): st[i]=_INV[st[i]]
+        addr(rks[0])
+    return bytes(st)
+def aes_ecb_encrypt(data,key):
+    pad=16-len(data)%16; data=data+bytes([pad])*pad
+    return b"".join(_aes_block(data[i:i+16],key) for i in range(0,len(data),16))
+def aes_ecb_decrypt(data,key):
+    out=b"".join(_aes_block(data[i:i+16],key,True) for i in range(0,len(data),16))
+    if not out or out[-1]<1 or out[-1]>16: raise ValueError("解密失败")
+    return out[:-out[-1]]
+
+def wyx_constants(cfg):
+    """协议常量：环境变量优先，其次本地口令加密导入；绝不内置第三方常量。"""
+    names={"sign_salt":"CMCC_WYX_SIGN_SALT","secret_key":"CMCC_WYX_SECRET_KEY",
+           "secret_val":"CMCC_WYX_SECRET_VAL","guest_token":"CMCC_WYX_GUEST_TOKEN"}
+    out={k:os.environ.get(v,"") for k,v in names.items()}
+    blob=wyx_cfg(cfg).get("protocol_enc","")
+    if blob and not all(out.values()):
+        try:
+            stored=json.loads(secret_value(blob,"无忧行协议常量"))
+            for k in out: out[k]=out[k] or str(stored.get(k,""))
+        except Exception: pass
+    return out
+
+class WyxClient:
+    """无忧行官方 HTTP 接口独立实现：签名+AES信封、禁止重定向、响应限大小。"""
+    def __init__(self,cfg,token=""):
+        self.cfg=cfg; self.token=token; self.c=wyx_constants(cfg)
+    def _require(self):
+        missing=[k for k,v in self.c.items() if not v]
+        if missing:
+            raise SystemExit("缺无忧行协议常量（"+",".join(missing)+"）：先 wyx-import-constants "
+                             "从自己官方App提取后本地导入，或设 CMCC_WYX_* 环境变量")
+    def _sign(self,ts):
+        salt=self.c["sign_salt"].encode()
+        block=bytes((b+i)&255 for i,b in enumerate(salt[:8]))+int(ts).to_bytes(8,"big")
+        return hashlib.sha1(block).hexdigest()
+    def _envelope(self,payload):
+        ts_rand=str(int(time.time()*1000)+secrets.randbelow(100)+100)
+        key=hashlib.md5((self.c["secret_val"]+ts_rand).encode()).hexdigest()[8:24].encode()
+        body=base64.b64encode(aes_ecb_encrypt(json.dumps(payload,ensure_ascii=False).encode(),key)).decode()
+        sec=base64.b64encode(f"{self.c['secret_key']};{ts_rand};01".encode()).decode()
+        return {"sec":sec,"body":body}
+    def _open(self,resp):
+        if isinstance(resp.get("body"),str) and resp.get("sec"):
+            try:
+                ts_rand=base64.b64decode(resp["sec"]).decode().split(";")[1]
+                key=hashlib.md5((self.c["secret_val"]+ts_rand).encode()).hexdigest()[8:24].encode()
+                return json.loads(aes_ecb_decrypt(base64.b64decode(resp["body"]),key))
+            except Exception: return {}
+        return resp.get("body") or {}
+    def call(self,path,payload=None,encrypted=True):
+        self._require(); ts=str(int(time.time()*1000))
+        q={"lang":"zh_CN","timestamp":ts,"sign":self._sign(ts)}
+        q["token" if self.token else "n_token"]=self.token or self.c["guest_token"]
+        from urllib.parse import urlencode
+        url=WYX_API_BASE+path+"?"+urlencode(q)
+        data=json.dumps(self._envelope(payload or {}) if encrypted else (payload or {}),
+                        ensure_ascii=False).encode()
+        req=urllib.request.Request(url,data=data,method="POST",headers={
+            "Content-Type":"application/json; charset=utf-8","Accept":"application/json"})
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*a,**k): return None
+        try:
+            with urllib.request.build_opener(_NoRedirect).open(req,timeout=20) as r:
+                raw=r.read(1_000_000)
+        except urllib.error.HTTPError as e:
+            raw=e.read(1_000_000)
+            if e.code in (401,403): raise ConnectionError("无忧行登录失效，请重新 wyx-login")
+            if not raw: raise ConnectionError(f"无忧行接口 HTTP {e.code}")
+        resp=json.loads(raw.decode())
+        if str(resp.get("code"))!="0":
+            msg=str(resp.get("msg") or resp.get("message") or resp.get("code"))
+            if any(x in msg.lower() for x in ("token","expired","invalid")) or "失效" in msg or "过期" in msg:
+                raise ConnectionError("无忧行登录失效，请重新 wyx-login")
+            raise ConnectionError("无忧行接口失败: "+scrub(msg)[:120])
+        return self._open(resp)
+    def request_code(self,phone):
+        return self.call("user/v1/getCodeNumber",{"country_code":"86","mobile":phone,"sendType":1})
+    def login_code(self,phone,code):
+        body=self.call("user/v1/phoneCodeLogin",
+                       {"country_code":"86","mobile":phone,"verify_code":code})
+        if not body.get("token"): raise ConnectionError("登录未返回令牌")
+        return body
+    def get_user(self): return self.call("service/user/v1/getUser","")
+    def refresh(self): return self.call("service/voip/v1/refreshToken",{},encrypted=False)
+    def call_status(self,device_id):
+        return self.call("service/voip/v1/getCallStatus",{"device_id":device_id},encrypted=False)
+    def set_hosting(self,device_id,on):
+        return self.call("service/voip/v1/setVoip",
+                         {"cs_forward":"2" if on else "1","device_id":device_id})
+
+def wyx_entry(cfg,alias,create=False):
+    w=wyx_cfg(cfg); e=next((x for x in w["accounts"] if x["alias"]==alias),None)
+    if not e and create:
+        e={"alias":alias,"hosting":"unknown","added_at":time.time(),
+           "device_id":str(uuid.uuid4())}; w["accounts"].append(e)
+    return e
+
+def cmd_wyx_import_constants(_):
+    cfg=load_config()
+    print("从自己官方App提取的协议常量本地导入（口令加密，不回显、不上传）：")
+    vals={}
+    for k,label in [("sign_salt","签名盐"),("secret_key","secretKey"),
+                    ("secret_val","secretVal"),("guest_token","访客n_token")]:
+        vals[k]=getpass.getpass(label+": ").strip()
+        if not vals[k]: raise SystemExit("常量不能为空")
+    wyx_cfg(cfg)["protocol_enc"]=encrypt_secret(json.dumps(vals),required_passphrase())
+    save_config(cfg); print("协议常量已口令加密存本地")
+
+def cmd_wyx_login(args):
+    cfg=load_config(); acct=find(cfg,args.alias); phone=clean_phone(acct["phone"])
+    client=WyxClient(cfg)
+    print(f"向 {label(acct)} {mask_phone(phone)} 发送无忧行短信验证码（不存密码）…")
+    client.request_code(phone)
+    code=input("输入短信验证码: ").strip()
+    if not re.fullmatch(r"\d{4,8}",code): raise SystemExit("验证码格式不对")
+    body=client.login_code(phone,code); code=""
+    e=wyx_entry(cfg,args.alias,create=True)
+    e["token"]=encrypt_secret(str(body["token"]),required_passphrase())
+    if body.get("user_id"): e["user_id"]=str(body["user_id"])
+    e["login_at"]=e["last_ok_at"]=time.time(); e["auth_fails"]=0
+    save_config(cfg)
+    print(f"无忧行登录成功 {label(acct)}，令牌已口令加密（未存密码）")
+    if args.hosting:
+        cmd_wyx_hosting(argparse.Namespace(alias=args.alias,state="on"))
+
+def cmd_wyx_logout(args):
+    cfg=load_config(); e=wyx_entry(cfg,args.alias)
+    if e: e.pop("token",None); e["hosting"]="unknown"; save_config(cfg)
+    print(f"已清除 {args.alias} 无忧行令牌")
+
+def cmd_wyx_hosting(args):
+    cfg=load_config(); acct=find(cfg,args.alias); e=wyx_entry(cfg,args.alias)
+    if not e or not e.get("token"): raise SystemExit("先 wyx-login 登录换令牌")
+    client=WyxClient(cfg,secret_value(e["token"],"无忧行令牌"))
+    on=args.state=="on"
+    try:
+        st=client.call_status(e.setdefault("device_id",str(uuid.uuid4())))
+        if on and str(st.get("authentication_code"))!="1":
+            print("提示：尚未可信设备验证，首次开启托管可能被拒；请用该号码移动数据网络验证后重试")
+        client.set_hosting(e["device_id"],on)
+    except Exception as ex:
+        raise SystemExit(scrub(ex))
+    e["hosting"]="on" if on else "off"; e["last_ok_at"]=time.time(); save_config(cfg)
+    print(f"{label(acct)} 无忧行托管已{'开启' if on else '关闭'}")
+
+def cmd_wyx_check(args):
+    cfg=load_config(); e=wyx_entry(cfg,args.alias)
+    if not e or not e.get("token"): raise SystemExit("未登录，先 wyx-login")
+    client=WyxClient(cfg,secret_value(e["token"],"无忧行令牌"))
+    try:
+        client.refresh(); e["last_ok_at"]=time.time(); e["auth_fails"]=0; save_config(cfg)
+        print(f"{args.alias} 无忧行令牌有效，保活刷新成功")
+    except Exception as ex:
+        e["auth_fails"]=e.get("auth_fails",0)+1; save_config(cfg)
+        raise SystemExit(scrub(ex))
+
+def start_wyx_keeper(cfg,on_alert,stop):
+    """保活：定期 refreshToken，连续失效提醒重新验证码登录，恢复通知一次。"""
+    def loop():
+        health=Health()
+        while not stop.wait(_env_int("CMCC_WYX_CHECK_INTERVAL",3600,300,86400)):
+            for e in list(wyx_cfg(cfg)["accounts"]):
+                if not e.get("token"): continue
+                disp=wyx_label(cfg["accounts"],e["alias"])
+                try:
+                    WyxClient(cfg,secret_value(e["token"],"无忧行令牌")).refresh()
+                    e["last_ok_at"]=time.time(); e["auth_fails"]=0
+                    rec=health.ok("wyx-"+e["alias"],disp)
+                    if rec and on_alert: on_alert(rec+"（无忧行令牌恢复）")
+                except Exception as ex:
+                    e["auth_fails"]=e.get("auth_fails",0)+1
+                    alert=health.fail("wyx-"+e["alias"],disp,auth=_is_auth_error(ex))
+                    if alert and on_alert:
+                        on_alert(f"【保活】{disp} 无忧行令牌疑似失效，请重新运行 wyx-login {e['alias']} 验证码登录")
+                save_config(cfg)
+    threading.Thread(target=loop,daemon=True).start()
+
 class WyxBridge:
     """本机回环事件桥：供自建转发脚本/Jochen 类服务把无忧行短信/来电推入中控。
     安全：硬编码只绑 127.0.0.1（不暴露公网）、共享密钥哈希校验、16KB 上限、
     限流、日志零正文。POST /wyx/event {alias,kind,from,text} + 头 X-Wyx-Secret。"""
     def __init__(self, cfg, on_event, port=WYX_BRIDGE_PORT):
         self.cfg, self.on_event, self.port = cfg, on_event, port
-        self._hits = []
+        self._hits = []; self.calls={}
     def start(self):
         secret_hash = wyx_cfg(self.cfg).get("bridge_secret_hash", "")
         if not secret_hash:
@@ -860,7 +1118,32 @@ class WyxBridge:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers(); self.wfile.write(body)
+            def do_GET(self):
+                m=re.fullmatch(r"/wyx/call/([A-Za-z0-9_\-]{20,80})",self.path)
+                if not m: return self._reply(404,"not found")
+                h=hashlib.sha256(m.group(1).encode()).hexdigest()
+                call=bridge.calls.get(h)
+                if not call or call["exp"]<time.time(): return self._reply(410,"expired")
+                page=("<!doctype html><meta name=viewport content='width=device-width'>"
+                      "<title>无忧行来电</title><body style='font-family:sans-serif;text-align:center'>"
+                      f"<h2>{call['label']} 来电</h2><p>{call['from']}</p>"
+                      "<form method=post><button name=a value=answer style='font-size:22px;padding:16px 36px'>接听</button> "
+                      "<button name=a value=reject style='font-size:22px;padding:16px 36px'>拒接</button></form>"
+                      "<p>语音媒体经本机桥接，页面不加载任何第三方资源。</p>")
+                body=page.encode(); self.send_response(200)
+                self.send_header("Content-Type","text/html; charset=utf-8")
+                self.send_header("Content-Security-Policy","default-src 'none'; form-action 'self'")
+                self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
             def do_POST(self):
+                m=re.fullmatch(r"/wyx/call/([A-Za-z0-9_\-]{20,80})",self.path)
+                if m:
+                    h=hashlib.sha256(m.group(1).encode()).hexdigest()
+                    call=bridge.calls.pop(h,None)
+                    if not call or call["exp"]<time.time(): return self._reply(410,"expired")
+                    n=min(int(self.headers.get("Content-Length") or 0),1024)
+                    action="接听" if b"answer" in self.rfile.read(n) else "拒接"
+                    bridge.on_event(f"【无忧行】{call['label']} 网页{action}（等待语音桥接通）")
+                    return self._reply(200,action)
                 now = time.time()
                 bridge._hits = [t for t in bridge._hits if now - t < 60]
                 if len(bridge._hits) >= 60:
@@ -882,6 +1165,14 @@ class WyxBridge:
                 except Exception:
                     return self._reply(400, "bad event")
                 print(f"[无忧行] 收到事件 alias={alias}", flush=True)
+                if d.get("kind")=="call":
+                    tok=secrets.token_urlsafe(32)
+                    bridge.calls[hashlib.sha256(tok.encode()).hexdigest()]={
+                        "exp":time.time()+120,"label":wyx_label(bridge.cfg["accounts"],alias),
+                        "from":mask_phone(d.get("from",""))}
+                    base=os.environ.get("CMCC_WYX_WEB_BASE","").rstrip("/")
+                    if base.startswith("https://"):
+                        text+=f"\n网页接听（2分钟有效）: {base}/wyx/call/{tok}"
                 bridge.on_event(text)
                 return self._reply(200, "ok")
         srv = ThreadingHTTPServer(("127.0.0.1", self.port), H)  # 只听回环，禁止公网暴露
@@ -968,6 +1259,7 @@ def cmd_master(args):
               wyx_accounts=wyx_cfg(cfg)["accounts"])
     hub.on_summary = lambda text: hub.send_via(master, text)
     start_wyx_bridge(cfg, lambda text: hub.send_via(master, text))
+    start_wyx_keeper(cfg, lambda text: hub.send_via(master, text), hub.stop)
     hub.on_master_command = lambda text: hub.send_via(master, hub.execute(text))
     hub.start()
     print(f"中控启动：主号={master['alias']}，共{len(cfg['accounts'])}个号。主号发「帮助」查看指令。", flush=True)
@@ -1237,6 +1529,7 @@ def cmd_wechat(_):
               on_alert=wx.send_wechat, alert_alias=alert_alias,
               wyx_accounts=wyx_cfg(cfg)["accounts"])
     start_wyx_bridge(cfg, wx.queue_summary)
+    start_wyx_keeper(cfg, wx.queue_summary, hub.stop)
     alert_acct = next(a for a in cfg["accounts"] if a["alias"] == alert_alias)
     wx.on_alert = lambda text: hub.send_via(alert_acct, text)
     hub.start()
@@ -1280,6 +1573,14 @@ def main():
     p = sub.add_parser("wyx-status", help="无忧行托管状态（--probe 只测官方接口连通性）")
     p.add_argument("--probe", action="store_true"); p.set_defaults(fn=cmd_wyx_status)
     sub.add_parser("wyx-bridge-secret", help="生成本机事件桥密钥（只存哈希）").set_defaults(fn=cmd_wyx_bridge_secret)
+    sub.add_parser("wyx-import-constants", help="本地导入协议常量（口令加密）").set_defaults(fn=cmd_wyx_import_constants)
+    p = sub.add_parser("wyx-login", help="手机号+短信验证码登录无忧行换令牌（不存密码）")
+    p.add_argument("alias"); p.add_argument("--hosting", action="store_true", help="登录后开启托管")
+    p.set_defaults(fn=cmd_wyx_login)
+    p = sub.add_parser("wyx-logout", help="清除无忧行令牌"); p.add_argument("alias"); p.set_defaults(fn=cmd_wyx_logout)
+    p = sub.add_parser("wyx-hosting", help="开启/关闭无忧行托管"); p.add_argument("alias")
+    p.add_argument("state", choices=["on","off"]); p.set_defaults(fn=cmd_wyx_hosting)
+    p = sub.add_parser("wyx-check", help="刷新保活并验证无忧行令牌"); p.add_argument("alias"); p.set_defaults(fn=cmd_wyx_check)
     p = sub.add_parser("wyx-event", help="本地注入无忧行短信/来电事件（脚本集成/测试）")
     p.add_argument("alias"); p.add_argument("kind", choices=["sms", "call", "missed_call"])
     p.add_argument("--from", dest="frm", default=""); p.add_argument("--text", default="")
