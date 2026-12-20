@@ -143,6 +143,9 @@ def load_config() -> dict:
         for a in cfg["accounts"]:
             if a.get("api_key") and not a["api_key"].startswith("enc1:"):
                 a["api_key"] = encrypt_secret(a["api_key"], pw); changed = True
+        for a in (cfg.get("wuyouxing") or {}).get("accounts", []):
+            if a.get("token") and not a["token"].startswith("enc1:"):
+                a["token"] = encrypt_secret(a["token"], pw); changed = True
     if changed:
         save_config(cfg)
     return cfg
@@ -471,6 +474,7 @@ def parse_command(text):
     if t in ("状态", "status"): return ("status", None, "")
     if t in ("列表", "list"): return ("list", None, "")
     if t in ("帮助", "help", "?", "？"): return ("help", None, "")
+    if t in ("无忧行", "无忧行状态", "wyx"): return ("wyx_status", None, "")
     m = re.match(r"^群发\s*[:：]\s*(.+)$", t, re.S)
     if m: return ("broadcast", None, m.group(1).strip())
     m = re.match(r"^单发\s+(.+?)\s*[:：]\s*(.+)$", t, re.S)
@@ -497,7 +501,7 @@ def label(a):
     """推送显示名：【别名·备注】，无备注【别名】。"""
     return f"【{a['alias']}·{a['note']}】" if a.get("note") else f"【{a['alias']}】"
 
-HELP_TEXT = "【中控】指令（前加控制口令+空格）：\n群发：内容\n别名：内容 / 备注名：内容（单个执行）\n单发 别名：内容\n状态\n列表\n帮助"
+HELP_TEXT = "【中控】指令（前加控制口令+空格）：\n群发：内容\n别名：内容 / 备注名：内容（单个执行）\n单发 别名：内容\n状态\n列表\n无忧行状态\n帮助"
 
 def _env_int(name, default, lo, hi):
     try:
@@ -578,13 +582,14 @@ class Health:
 class Hub:
     """多号连接与指令执行核心，主号中控 / 微信 iLink 控制共用。"""
     def __init__(self, accounts, on_summary=None, master_alias=None, on_master_command=None,
-                 code_hash="", on_alert=None, alert_alias=None):
+                 code_hash="", on_alert=None, alert_alias=None, wyx_accounts=None):
         self.accounts = accounts
         self.on_summary = on_summary
         self.master_alias = master_alias
         self.on_master_command = on_master_command
         self.on_alert = on_alert          # 优先提醒通道（如微信），返回 True 表示已送达
         self.alert_alias = alert_alias or master_alias  # 备用提醒号（主号）
+        self.wyx_accounts = wyx_accounts or []
         self.health = Health()
         self.clients, self.lock = {}, threading.Lock()
         self.stop = threading.Event()
@@ -685,6 +690,8 @@ class Hub:
                      + ("（主号）" if a['alias'] == self.master_alias else "")
                      for a in self.accounts]
             return "【中控】号码列表\n" + "\n".join(lines)
+        if kind == "wyx_status":
+            return wyx_status_text(self.accounts, self.wyx_accounts)
         if kind == "status":
             with self.lock:
                 snap = dict(self.clients)
@@ -694,6 +701,8 @@ class Hub:
                 h = self.health.snapshot(a['alias'])
                 extra = "" if alive or not h.get("auth_fails") else f"（连续认证失败{h['auth_fails']}次）"
                 lines.append(f"{label(a)} {'在线' if alive else '离线'}{extra}")
+            if self.wyx_accounts:
+                lines.append(wyx_status_text(self.accounts, self.wyx_accounts))
             return "【中控】状态\n" + "\n".join(lines)
         if kind == "broadcast":
             results = [(a, self.send_via(a, content)) for a in self.accounts]
@@ -713,7 +722,7 @@ class Hub:
             if msg.get("type") in ("auth_ok", "pong"):
                 return
             text = _msg_text(msg)[:2000]
-            if not text or text.startswith(("【中控】", "【汇总】", "【保活】")):
+            if not text or text.startswith(("【中控】", "【汇总】", "【保活】", "【无忧行】")):
                 return
             master = next((a for a in self.accounts if a['alias'] == self.master_alias), None)
             if master and acct["alias"] == master["alias"] and self.on_master_command:
@@ -783,6 +792,170 @@ class Hub:
             print("\n停止中控")
         self.stop.set()
 
+# ---------- 无忧行整合（独立实现，仅参考公开协议事实，不含第三方代码） ----------
+# 定位：托管状态登记 + 短信/来电事件经本机回环桥接汇总到微信/主号中控。
+# 语音接听仍走无忧行官方 App（SIP/Juphoon 语音栈不在本工具内重实现，避免闭源库与
+# AGPL 代码引入）。默认不开 Telegram/Bark 等第三方推送；管理/桥接面只听 127.0.0.1。
+WYX_OFFICIAL_HOST = "app3.jegotrip.com.cn"  # 无忧行官方接口域名（硬编码防劫持）
+WYX_BRIDGE_PORT = 18765
+
+def wyx_cfg(cfg):
+    w = cfg.setdefault("wuyouxing", {})
+    w.setdefault("accounts", [])
+    w.setdefault("third_party_push", False)  # 默认关：短信不出自家机器
+    return w
+
+def wyx_label(accounts, alias):
+    a = next((x for x in accounts if x["alias"] == alias), None)
+    return label(a) if a else f"【{alias}】"
+
+def wyx_status_text(accounts, wyx_accounts):
+    if not wyx_accounts:
+        return "【无忧行】未配置（先 wyx-add 绑定副卡）"
+    names = {"on": "托管中", "off": "未托管", "unknown": "状态未知"}
+    lines = []
+    for w in wyx_accounts:
+        last = ""
+        if w.get("last_event_at"):
+            last = f"，最近{w.get('last_event_type','事件')} " + time.strftime(
+                "%m-%d %H:%M", time.localtime(w["last_event_at"]))
+        lines.append(f"{wyx_label(accounts, w['alias'])} {names.get(w.get('hosting','unknown'),'状态未知')}{last}")
+    return "【无忧行】托管状态\n" + "\n".join(lines)
+
+def format_wyx_event(accounts, alias, kind, frm, text=""):
+    kind_cn = {"sms": "短信", "call": "来电", "missed_call": "未接来电"}.get(kind, "事件")
+    body = f": {safe_text(text)}" if kind == "sms" and text else ""
+    return f"【无忧行】{wyx_label(accounts, alias)} {kind_cn} {mask_phone(frm)}{body}"
+
+def apply_wyx_event(cfg, alias, kind, frm, text=""):
+    """登记事件（只记类型/时间，不存正文/来电号码），返回汇总文本。"""
+    if kind not in ("sms", "call", "missed_call"):
+        raise ValueError("事件类型须为 sms/call/missed_call")
+    w = next((x for x in wyx_cfg(cfg)["accounts"] if x["alias"] == alias), None)
+    if not w:
+        raise ValueError(f"无忧行未绑定别名 {alias}")
+    w["last_event_at"], w["last_event_type"] = time.time(), {"sms":"短信","call":"来电","missed_call":"未接来电"}[kind]
+    if w.get("hosting") == "unknown":
+        w["hosting"] = "on"  # 能收到托管事件即视为托管中
+    return format_wyx_event(cfg["accounts"], alias, kind, frm, text)
+
+class WyxBridge:
+    """本机回环事件桥：供自建转发脚本/Jochen 类服务把无忧行短信/来电推入中控。
+    安全：硬编码只绑 127.0.0.1（不暴露公网）、共享密钥哈希校验、16KB 上限、
+    限流、日志零正文。POST /wyx/event {alias,kind,from,text} + 头 X-Wyx-Secret。"""
+    def __init__(self, cfg, on_event, port=WYX_BRIDGE_PORT):
+        self.cfg, self.on_event, self.port = cfg, on_event, port
+        self._hits = []
+    def start(self):
+        secret_hash = wyx_cfg(self.cfg).get("bridge_secret_hash", "")
+        if not secret_hash:
+            return False
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        bridge = self
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass  # 零日志正文/来源
+            def _reply(self, code, msg):
+                body = json.dumps({"ok": code == 200, "msg": msg}).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+            def do_POST(self):
+                now = time.time()
+                bridge._hits = [t for t in bridge._hits if now - t < 60]
+                if len(bridge._hits) >= 60:
+                    return self._reply(429, "rate limited")
+                bridge._hits.append(now)
+                if self.path != "/wyx/event":
+                    return self._reply(404, "not found")
+                if not verify_code(self.headers.get("X-Wyx-Secret", ""), secret_hash):
+                    return self._reply(401, "bad secret")
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n <= 0 or n > 16384:
+                        return self._reply(413, "too large")
+                    d = json.loads(self.rfile.read(n).decode())
+                    alias = clean_alias(d.get("alias", ""))
+                    text = apply_wyx_event(bridge.cfg, alias, str(d.get("kind", "")),
+                                           str(d.get("from", "")), str(d.get("text", ""))[:2000])
+                    save_config(bridge.cfg)
+                except Exception:
+                    return self._reply(400, "bad event")
+                print(f"[无忧行] 收到事件 alias={alias}", flush=True)
+                bridge.on_event(text)
+                return self._reply(200, "ok")
+        srv = ThreadingHTTPServer(("127.0.0.1", self.port), H)  # 只听回环，禁止公网暴露
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        print(f"[无忧行] 本机事件桥已启动 127.0.0.1:{self.port}（不暴露公网）", flush=True)
+        return True
+
+def start_wyx_bridge(cfg, on_event):
+    try:
+        return WyxBridge(cfg, on_event).start()
+    except Exception as e:
+        print(f"[无忧行] 事件桥启动失败({type(e).__name__})，中控继续运行", file=sys.stderr, flush=True)
+        return False
+
+def cmd_wyx_add(args):
+    cfg = load_config(); acct = find(cfg, args.alias)
+    w = wyx_cfg(cfg)
+    if any(x["alias"] == args.alias for x in w["accounts"]):
+        raise SystemExit(f"无忧行已绑定 {args.alias}")
+    print("提醒：先用副卡试托管，确认短信/来电正常再考虑主号；托管后副卡可拔卡，"
+          "但长期离线/欠费有风控与回收风险，偶尔插卡上线。")
+    token = getpass.getpass("无忧行登录令牌（可留空仅登记状态，不回显）: ").strip()
+    entry = {"alias": args.alias, "hosting": "unknown", "added_at": time.time()}
+    if token:
+        if len(token) > 4096:
+            raise SystemExit("令牌过长")
+        entry["token"] = encrypt_secret(token, required_passphrase())
+    w["accounts"].append(entry); save_config(cfg)
+    print(f"已绑定无忧行 {label(acct)} {'令牌已口令加密' if token else '未存令牌'}；"
+          "在官方App开启托管后用 wyx-set 标记状态")
+
+def cmd_wyx_list(_):
+    cfg = load_config()
+    print(wyx_status_text(cfg["accounts"], wyx_cfg(cfg)["accounts"]))
+    for w in wyx_cfg(cfg)["accounts"]:
+        print(f"  {w['alias']} 令牌={'口令加密' if w.get('token') else '未存'} 第三方推送=关")
+
+def cmd_wyx_remove(args):
+    cfg = load_config(); w = wyx_cfg(cfg)
+    w["accounts"] = [x for x in w["accounts"] if x["alias"] != args.alias]
+    save_config(cfg); print(f"已解绑无忧行 {args.alias}（令牌随配置删除）")
+
+def cmd_wyx_set(args):
+    cfg = load_config()
+    w = next((x for x in wyx_cfg(cfg)["accounts"] if x["alias"] == args.alias), None)
+    if not w:
+        raise SystemExit(f"无忧行未绑定 {args.alias}，先 wyx-add")
+    w["hosting"] = args.state; save_config(cfg)
+    print(wyx_status_text(cfg["accounts"], wyx_cfg(cfg)["accounts"]))
+
+def cmd_wyx_status(args):
+    cfg = load_config()
+    print(wyx_status_text(cfg["accounts"], wyx_cfg(cfg)["accounts"]))
+    if args.probe:  # 只做 TLS 连通性探测，不发送任何凭证
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection((WYX_OFFICIAL_HOST, 443), timeout=8) as raw:
+                with ctx.wrap_socket(raw, server_hostname=WYX_OFFICIAL_HOST):
+                    print(f"官方接口 {WYX_OFFICIAL_HOST} TLS 连通（未发送凭证）")
+        except Exception as e:
+            print(f"官方接口连通性异常({type(e).__name__})，托管状态以官方App为准", file=sys.stderr)
+
+def cmd_wyx_bridge_secret(_):
+    cfg = load_config(); secret = secrets.token_urlsafe(24)
+    wyx_cfg(cfg)["bridge_secret_hash"] = hash_code(secret); save_config(cfg)
+    print("本机事件桥密钥（只显示这一次，配置里只存哈希）:\n" + secret)
+    print(f"用法：POST http://127.0.0.1:{WYX_BRIDGE_PORT}/wyx/event，头 X-Wyx-Secret: <密钥>")
+
+def cmd_wyx_event(args):
+    cfg = load_config()
+    text = apply_wyx_event(cfg, args.alias, args.kind, args.frm, args.text or "")
+    save_config(cfg); print(text)
+
+
 def cmd_master(args):
     cfg = load_config()
     master = find(cfg, args.alias)
@@ -791,8 +964,10 @@ def cmd_master(args):
         save_config(cfg)
         print("主号控制口令已设置（哈希存储），指令须以「口令 」开头")
     hub = Hub(cfg["accounts"], master_alias=master["alias"],
-              code_hash=cfg["master_code_hash"])
+              code_hash=cfg["master_code_hash"],
+              wyx_accounts=wyx_cfg(cfg)["accounts"])
     hub.on_summary = lambda text: hub.send_via(master, text)
+    start_wyx_bridge(cfg, lambda text: hub.send_via(master, text))
     hub.on_master_command = lambda text: hub.send_via(master, hub.execute(text))
     hub.start()
     print(f"中控启动：主号={master['alias']}，共{len(cfg['accounts'])}个号。主号发「帮助」查看指令。", flush=True)
@@ -975,7 +1150,7 @@ class ILinkControl:
                     text = "".join((it.get("text_item") or {}).get("text", "")
                                    for it in (msg.get("item_list") or [])
                                    if it.get("type") == 1).strip()[:2000]
-                    if not text or text.startswith(("【中控】", "【汇总】", "【保活】")):
+                    if not text or text.startswith(("【中控】", "【汇总】", "【保活】", "【无忧行】")):
                         continue
                     threading.Thread(
                         target=lambda c=text: self.send_wechat(hub.execute(c)),
@@ -1059,7 +1234,9 @@ def cmd_wechat(_):
     if alert_alias not in {a["alias"] for a in cfg["accounts"]}:
         alert_alias = cfg["accounts"][0]["alias"]
     hub = Hub(cfg["accounts"], on_summary=wx.queue_summary, code_hash=wx.code_hash,
-              on_alert=wx.send_wechat, alert_alias=alert_alias)
+              on_alert=wx.send_wechat, alert_alias=alert_alias,
+              wyx_accounts=wyx_cfg(cfg)["accounts"])
+    start_wyx_bridge(cfg, wx.queue_summary)
     alert_acct = next(a for a in cfg["accounts"] if a["alias"] == alert_alias)
     wx.on_alert = lambda text: hub.send_via(alert_acct, text)
     hub.start()
@@ -1093,6 +1270,20 @@ def main():
     sub.add_parser("wechat-login", help="微信扫码绑定 iLink（纯本地直连）").set_defaults(fn=cmd_wechat_login)
     sub.add_parser("wechat-check", help="查看微信绑定状态").set_defaults(fn=cmd_wechat_check)
     sub.add_parser("wechat", help="微信 iLink 控制移动多号（常驻）").set_defaults(fn=cmd_wechat)
+    p = sub.add_parser("wyx-add", help="绑定无忧行到已有别名（副卡优先，令牌加密）")
+    p.add_argument("alias"); p.set_defaults(fn=cmd_wyx_add)
+    sub.add_parser("wyx-list", help="无忧行绑定/托管状态").set_defaults(fn=cmd_wyx_list)
+    p = sub.add_parser("wyx-remove"); p.add_argument("alias"); p.set_defaults(fn=cmd_wyx_remove)
+    p = sub.add_parser("wyx-set", help="标记托管状态 on/off/unknown")
+    p.add_argument("alias"); p.add_argument("state", choices=["on", "off", "unknown"])
+    p.set_defaults(fn=cmd_wyx_set)
+    p = sub.add_parser("wyx-status", help="无忧行托管状态（--probe 只测官方接口连通性）")
+    p.add_argument("--probe", action="store_true"); p.set_defaults(fn=cmd_wyx_status)
+    sub.add_parser("wyx-bridge-secret", help="生成本机事件桥密钥（只存哈希）").set_defaults(fn=cmd_wyx_bridge_secret)
+    p = sub.add_parser("wyx-event", help="本地注入无忧行短信/来电事件（脚本集成/测试）")
+    p.add_argument("alias"); p.add_argument("kind", choices=["sms", "call", "missed_call"])
+    p.add_argument("--from", dest="frm", default=""); p.add_argument("--text", default="")
+    p.set_defaults(fn=cmd_wyx_event)
     args = ap.parse_args()
     if getattr(args, "alias", None) is None and not getattr(args, "all", False) \
             and args.cmd in ("check", "send", "listen"):
