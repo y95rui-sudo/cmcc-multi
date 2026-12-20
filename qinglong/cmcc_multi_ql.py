@@ -100,6 +100,7 @@ def main():
                      wyx_accounts=cm.wyx_cfg(cfg)["accounts"])
         hub.on_summary = lambda text: hub.send_via(master, text)
         cm.start_wyx_bridge(cfg, lambda text: hub.send_via(master, text))
+        cm.start_wyx_keeper(cfg, lambda text: hub.send_via(master, text), hub.stop)
         hub.on_master_command = lambda text: hub.send_via(master, hub.execute(text))
         hub.start(); hub.wait()
     elif mode == "listen":
