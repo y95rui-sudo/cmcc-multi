@@ -96,8 +96,10 @@ def main():
             cfg["master_code_hash"] = cm.hash_code(code)
             cm.save_config(cfg)
         hub = cm.Hub(cfg["accounts"], master_alias=master["alias"],
-                     code_hash=cfg["master_code_hash"])
+                     code_hash=cfg["master_code_hash"],
+                     wyx_accounts=cm.wyx_cfg(cfg)["accounts"])
         hub.on_summary = lambda text: hub.send_via(master, text)
+        cm.start_wyx_bridge(cfg, lambda text: hub.send_via(master, text))
         hub.on_master_command = lambda text: hub.send_via(master, hub.execute(text))
         hub.start(); hub.wait()
     elif mode == "listen":
